@@ -1,0 +1,300 @@
+-- Stack script of demo/hxtNetTest.hyperxtalk (the stack is built from this
+-- file by test/build_demo.hyperxtalkscript; edit here and run
+-- ./test/run.sh build_demo).
+--
+-- A window for trying the Net library by hand on any platform.  It loads the
+-- library from the folder "com.hyperxtalk.library.net" beside the stack, or
+-- from ../build, unless the library is already installed in the IDE.
+
+constant kMargin = 12
+constant kKind = "com.hyperxtalk.library.net"
+constant kCheckURL = "https://example.com/"
+
+local sStart, sLabel, sCheck, sCheckLeft, sCheckFailed, sTicks, sTickMessage
+
+on preOpenStack
+   set the loc of me to the screenLoc
+   netTestLayout
+   put empty into field "log"
+   netTestLoadLibrary
+   put 0 into sTicks
+   cancel sTickMessage
+   netTestTick
+end preOpenStack
+
+on closeStack
+   cancel sTickMessage
+   netTestCancelAll
+end closeStack
+
+on resizeStack
+   netTestLayout
+end resizeStack
+
+--------------------------------------------------------------------------------
+-- The library
+
+command netTestLoadLibrary
+   local tFolder, tPkg, tCode, tCandidate
+   if kKind is not among the lines of the loadedExtensions then
+      set the itemDelimiter to "/"
+      put item 1 to -2 of the effective filename of me into tFolder
+      repeat for each line tCandidate in (tFolder & "/" & kKind) & return & (item 1 to -2 of tFolder & "/build/" & kKind)
+         if there is a file (tCandidate & "/module.lcm") then
+            put tCandidate into tPkg
+            exit repeat
+         end if
+      end repeat
+      if tPkg is empty then
+         netTestLog "The Net library was not found. Put the folder" && kKind && "beside this stack, or install the .lce with the Extension Manager."
+         exit netTestLoadLibrary
+      end if
+      -- the native library for this machine, in the folder the IDE would use
+      if the platform is "MacOS" then
+         put the processor & "-mac" into tCode
+      else if the platform is "Win32" then
+         put the processor & "-win32" into tCode
+      else
+         put the processor & "-" & toLower(the platform) into tCode
+      end if
+      if there is a folder (tPkg & "/code/" & tCode) then
+         set the revLibraryMapping["libcurl"] to tPkg & "/code/" & tCode & "/libcurl"
+      end if
+      load extension from file (tPkg & "/module.lcm") with resource path tPkg
+      if the result is not empty then
+         netTestLog "The Net library did not load:" && the result
+         exit netTestLoadLibrary
+      end if
+      netTestLog "Loaded the library from" && tPkg
+   else
+      netTestLog "Using the Net library already loaded in the IDE."
+   end if
+   try
+      put hxtNetVersion() into field "version"
+      netTestLog "Platform:" && the platform && the processor
+   catch tError
+      put "libcurl could not be used" into field "version"
+      netTestLog "libcurl could not be used:" && line 1 of tError
+   end try
+end netTestLoadLibrary
+
+--------------------------------------------------------------------------------
+-- Requests
+
+function netTestStart pMethod, pURL, pHeaders, pBody, pLabel
+   local tId
+   if kKind is not among the lines of the loadedExtensions then
+      netTestLoadLibrary
+      if kKind is not among the lines of the loadedExtensions then return empty
+   end if
+   if field "timeout" is a number then
+      hxtNetSetTimeout field "timeout"
+   end if
+   try
+      put hxtNetRequest(pMethod, pURL, pHeaders, pBody, "netTestDone") into tId
+   catch tError
+      netTestLog "Could not start" && pMethod && pURL & ":" && line 1 of tError
+      return empty
+   end try
+   put the milliseconds into sStart[tId]
+   put pLabel into sLabel[tId]
+   netTestLog "#" & tId && "started:" && pLabel
+   return tId
+end netTestStart
+
+command netTestSend
+   local tMethod, tURL
+   put the label of button "method" into tMethod
+   put word 1 of field "url" into tURL
+   get netTestStart(tMethod, tURL, field "reqHeaders", field "reqBody", tMethod && tURL)
+end netTestSend
+
+command netTestSendFive
+   local tMethod, tURL, i
+   put the label of button "method" into tMethod
+   put word 1 of field "url" into tURL
+   repeat with i = 1 to 5
+      get netTestStart(tMethod, tURL, field "reqHeaders", field "reqBody", tMethod && tURL && "(" & i && "of 5)")
+   end repeat
+end netTestSendFive
+
+command netTestCancelAll
+   local tId, tIds
+   try
+      put hxtNetConnections() into tIds
+   catch tError
+      exit netTestCancelAll
+   end try
+   repeat for each line tId in tIds
+      if hxtNetCancel(tId) then
+         netTestLog "#" & tId && "cancelled"
+      end if
+      delete variable sStart[tId]
+      delete variable sLabel[tId]
+      delete variable sCheck[tId]
+   end repeat
+end netTestCancelAll
+
+-- The callback of every request this stack makes.
+on netTestDone pId, pStatus, pHeaders, pBody, pError
+   local tMs
+   put the milliseconds - sStart[pId] into tMs
+   if pError is not empty then
+      netTestLog "#" & pId && "failed after" && tMs && "ms:" && pError
+   else
+      netTestLog "#" & pId && "finished: status" && pStatus & "," && the number of bytes of pBody && "bytes in" && tMs && "ms"
+   end if
+   put pHeaders into field "respHeaders"
+   netTestShowBody pBody, pError
+   if sCheck[pId] is not empty then
+      netTestCheckResult pId, pStatus, pBody, pError
+   end if
+   delete variable sStart[pId]
+   delete variable sLabel[pId]
+end netTestDone
+
+command netTestShowBody pBody, pError
+   local tText
+   if pError is not empty then
+      put "Error:" && pError into field "respBody"
+      exit netTestShowBody
+   end if
+   put textDecode(pBody, "utf8") into tText
+   if the number of chars of tText > 20000 then
+      put char 1 to 20000 of tText & return & "[" & the number of bytes of pBody && "bytes in all]" into tText
+   end if
+   put tText into field "respBody"
+end netTestShowBody
+
+--------------------------------------------------------------------------------
+-- Quick check: a few requests whose outcome is known, so that one click
+-- says whether the library works on this machine.  It needs the internet.
+
+command netTestQuickCheck
+   local tId, i
+   put empty into sCheck
+   put 0 into sCheckLeft
+   put 0 into sCheckFailed
+   netTestLog "Quick check: an HTTPS page, a refused connection and five requests at once."
+   put netTestStart("GET", kCheckURL, empty, empty, "check: HTTPS page") into tId
+   netTestExpect tId, "https"
+   put netTestStart("GET", "http://127.0.0.1:9/", empty, empty, "check: refused connection") into tId
+   netTestExpect tId, "refused"
+   repeat with i = 1 to 5
+      put netTestStart("GET", kCheckURL, empty, empty, "check: at once," && i && "of 5") into tId
+      netTestExpect tId, "many"
+   end repeat
+end netTestQuickCheck
+
+command netTestExpect pId, pWhat
+   if pId is empty then
+      add 1 to sCheckFailed
+      exit netTestExpect
+   end if
+   put pWhat into sCheck[pId]
+   add 1 to sCheckLeft
+end netTestExpect
+
+command netTestCheckResult pId, pStatus, pBody, pError
+   local tPassed
+   switch sCheck[pId]
+      case "https"
+         put pError is empty and pStatus is 200 and textDecode(pBody, "utf8") contains "Example Domain" into tPassed
+         break
+      case "refused"
+         put pError is not empty into tPassed
+         break
+      case "many"
+         put pError is empty and pStatus is 200 into tPassed
+         break
+   end switch
+   if tPassed then
+      netTestLog "   PASS" && sLabel[pId]
+   else
+      netTestLog "   FAIL" && sLabel[pId]
+      add 1 to sCheckFailed
+   end if
+   delete variable sCheck[pId]
+   subtract 1 from sCheckLeft
+   if sCheckLeft is 0 then
+      if sCheckFailed is 0 then
+         netTestLog "Quick check: ALL PASSED"
+      else
+         netTestLog "Quick check:" && sCheckFailed && "FAILED"
+      end if
+   end if
+end netTestCheckResult
+
+--------------------------------------------------------------------------------
+-- The window
+
+-- Ten times a second: shows that scripts keep running while requests are
+-- under way.
+on netTestTick
+   local tActive
+   add 1 to sTicks
+   try
+      put the number of lines of hxtNetConnections() into tActive
+   catch tError
+      put 0 into tActive
+   end try
+   put "tick" && sTicks & "     active requests:" && tActive into field "clock"
+   send "netTestTick" to me in 100 milliseconds
+   put the result into sTickMessage
+end netTestTick
+
+command netTestLog pText
+   put the long time && pText & return after field "log"
+   set the vScroll of field "log" to the formattedHeight of field "log"
+end netTestLog
+
+command netTestClearLog
+   put empty into field "log"
+   put empty into field "respHeaders"
+   put empty into field "respBody"
+end netTestClearLog
+
+command netTestLayout
+   local tW, tH, tY, tHalf, tBottomTop, tLogTop
+   lock screen
+   put the width of this card into tW
+   put the height of this card into tH
+   put (tW - 3 * kMargin) div 2 into tHalf
+
+   -- the request line
+   put kMargin into tY
+   set the rect of button "method" to kMargin, tY, kMargin + 100, tY + 26
+   set the rect of button "send" to tW - kMargin - 90, tY, tW - kMargin, tY + 26
+   set the rect of field "url" to kMargin + 108, tY, tW - kMargin - 98, tY + 26
+
+   -- request headers and body
+   add 34 to tY
+   set the rect of field "reqHeadersLabel" to kMargin, tY, kMargin + tHalf, tY + 18
+   set the rect of field "reqBodyLabel" to 2 * kMargin + tHalf, tY, tW - kMargin, tY + 18
+   add 20 to tY
+   set the rect of field "reqHeaders" to kMargin, tY, kMargin + tHalf, tY + 70
+   set the rect of field "reqBody" to 2 * kMargin + tHalf, tY, tW - kMargin, tY + 70
+
+   -- the buttons
+   add 80 to tY
+   set the rect of button "quick" to kMargin, tY, kMargin + 120, tY + 26
+   set the rect of button "five" to kMargin + 128, tY, kMargin + 248, tY + 26
+   set the rect of button "cancel" to kMargin + 256, tY, kMargin + 356, tY + 26
+   set the rect of button "clear" to kMargin + 364, tY, kMargin + 444, tY + 26
+   set the rect of field "timeoutLabel" to kMargin + 456, tY + 4, kMargin + 546, tY + 24
+   set the rect of field "timeout" to kMargin + 548, tY + 1, kMargin + 598, tY + 25
+   set the rect of field "clock" to kMargin + 610, tY + 4, tW - kMargin, tY + 24
+
+   -- the response, then the log
+   add 36 to tY
+   put tH - kMargin - 18 - 150 into tLogTop
+   set the rect of field "respHeadersLabel" to kMargin, tY, kMargin + tHalf, tY + 18
+   set the rect of field "respBodyLabel" to 2 * kMargin + tHalf, tY, tW - kMargin, tY + 18
+   add 20 to tY
+   put max(tY + 60, tLogTop - kMargin) into tBottomTop
+   set the rect of field "respHeaders" to kMargin, tY, kMargin + tHalf, tBottomTop
+   set the rect of field "respBody" to 2 * kMargin + tHalf, tY, tW - kMargin, tBottomTop
+   set the rect of field "log" to kMargin, tBottomTop + kMargin, tW - kMargin, tH - kMargin - 22
+   set the rect of field "version" to kMargin, tH - kMargin - 18, tW - kMargin, tH - kMargin
+   unlock screen
+end netTestLayout

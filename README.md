@@ -96,6 +96,29 @@ docker build --platform linux/amd64 -t hxtnet-test -f test/Dockerfile.linux test
 docker run --rm --platform linux/amd64 -v "$PWD":/work -e HXT_ENGINE=/opt/hxt/engine --entrypoint bash hxtnet-test -c 'cd /work && ./test/run.sh'
 ```
 
+## Trying it by hand
+
+`demo/hxtNetTest.hyperxtalk` is a window for making requests: method, URL,
+headers and body, with the response and a log. **Quick check** makes seven
+requests whose outcome is known (an HTTPS page, a refused connection, five
+at once) and says PASS or FAIL, so one click tells whether the library
+works on a machine. It needs the internet.
+
+The stack loads the library from `../build`, or from a folder
+`com.hyperxtalk.library.net` beside it. To take it to another machine:
+
+```
+./build.sh && ./tools/make-kit.sh
+```
+
+makes `build/hxtNet-test-kit` (and a `.zip`): the stack, the built library
+and a README. Copy the folder to a Mac, Windows or Linux machine and open
+the stack in HyperXTalk.
+
+The stack is built from `demo/hxtNetTest-stackscript.txt` by
+`./test/run.sh build_demo`; `./test/run.sh demo` opens it off screen and
+presses its buttons.
+
 ## How it is packaged
 
 ```

@@ -1,0 +1,125 @@
+script "hxtNetBuildDemo"
+-- Builds demo/hxtNetTest.hyperxtalk from demo/hxtNetTest-stackscript.txt.
+-- Run with ./test/run.sh build_demo.
+
+local sLog
+
+on startup
+   put $HXTNET_OUT & "/build_demo.log" into sLog
+   put empty into url ("file:" & sLog)
+   try
+      buildDemo
+   catch tError
+      note "ERROR" && tError
+   end try
+   note "END"
+   quit
+end startup
+
+command note pText
+   open file sLog for append
+   write pText & return to file sLog
+   close file sLog
+end note
+
+command setScript pObject, pScript
+   set the script of pObject to pScript
+   if the result is not empty then note "COMPILE ERROR in" && pObject & ":" && the result
+end setScript
+
+command makeButton pName, pLabel, pHandler
+   create button pName
+   set the label of button pName to pLabel
+   setScript the long id of button pName, "on mouseUp" & return & "   " & pHandler & return & "end mouseUp"
+end makeButton
+
+-- A line of text on the card: a field nobody can type in.
+command makeLabel pName, pText
+   create field pName
+   set the lockText of field pName to true
+   set the traversalOn of field pName to false
+   set the opaque of field pName to false
+   set the showBorder of field pName to false
+   set the dontWrap of field pName to true
+   set the text of field pName to pText
+end makeLabel
+
+command makeEditField pName, pText
+   create field pName
+   set the text of field pName to pText
+end makeEditField
+
+command makeOutputField pName
+   create field pName
+   set the lockText of field pName to true
+   set the vScrollbar of field pName to true
+   set the textFont of field pName to "Menlo"
+   if the platform is "Win32" then set the textFont of field pName to "Consolas"
+   if the platform is "Linux" then set the textFont of field pName to "DejaVu Sans Mono"
+   set the textSize of field pName to 11
+end makeOutputField
+
+command buildDemo
+   local tFile, tScript
+   put $HXTNET_ROOT & "/demo/hxtNetTest.hyperxtalk" into tFile
+   put url ("binfile:" & $HXTNET_ROOT & "/demo/hxtNetTest-stackscript.txt") into tScript
+   put textDecode(tScript, "utf8") into tScript
+
+   lock messages
+   create invisible stack "hxtNetTest"
+   set the defaultStack to "hxtNetTest"
+   set the title of stack "hxtNetTest" to "hxtNet test"
+   set the width of stack "hxtNetTest" to 940
+   set the height of stack "hxtNetTest" to 700
+   set the minWidth of stack "hxtNetTest" to 860
+   set the minHeight of stack "hxtNetTest" to 520
+   set the resizable of stack "hxtNetTest" to true
+
+   create button "method"
+   set the style of button "method" to "menu"
+   set the menuMode of button "method" to "option"
+   set the text of button "method" to "GET" & return & "POST" & return & "PUT" & return & "PATCH" & return & "DELETE" & return & "HEAD"
+   set the label of button "method" to "GET"
+   makeEditField "url", "https://example.com/"
+   set the dontWrap of field "url" to true
+   setScript the long id of field "url", "on returnInField" & return & "   netTestSend" & return & "end returnInField" \
+         & return & "on enterInField" & return & "   netTestSend" & return & "end enterInField"
+   makeButton "send", "Send", "netTestSend"
+
+   makeLabel "reqHeadersLabel", "Request headers, one per line (Name: value)"
+   makeLabel "reqBodyLabel", "Request body"
+   makeEditField "reqHeaders", empty
+   makeEditField "reqBody", empty
+   set the vScrollbar of field "reqHeaders" to true
+   set the vScrollbar of field "reqBody" to true
+
+   makeButton "quick", "Quick check", "netTestQuickCheck"
+   set the tooltip of button "quick" to "Seven requests whose outcome is known: says PASS or FAIL in the log. Needs the internet."
+   makeButton "five", "Send 5 at once", "netTestSendFive"
+   makeButton "cancel", "Cancel all", "netTestCancelAll"
+   makeButton "clear", "Clear", "netTestClearLog"
+   makeLabel "timeoutLabel", "Timeout (s):"
+   set the textAlign of field "timeoutLabel" to "right"
+   makeEditField "timeout", "30"
+   set the dontWrap of field "timeout" to true
+   makeLabel "clock", "tick 0"
+   set the textAlign of field "clock" to "right"
+
+   makeLabel "respHeadersLabel", "Response headers"
+   makeLabel "respBodyLabel", "Response body"
+   makeOutputField "respHeaders"
+   makeOutputField "respBody"
+   makeOutputField "log"
+   makeLabel "version", empty
+   set the textSize of field "version" to 10
+
+   setScript the long id of stack "hxtNetTest", tScript
+   note "handlers:" && the number of lines of the revAvailableHandlers of stack "hxtNetTest"
+   unlock messages
+   dispatch "netTestLayout" to stack "hxtNetTest"
+   note "layout:" && it
+
+   set the visible of stack "hxtNetTest" to true
+   save stack "hxtNetTest" as tFile
+   note "saved:" && the result
+end buildDemo

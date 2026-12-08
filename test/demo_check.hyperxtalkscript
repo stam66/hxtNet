@@ -1,0 +1,70 @@
+script "hxtNetDemoCheck"
+-- Opens the test stack off screen, presses its buttons and writes a
+-- snapshot.  Run with ./test/run.sh demo.  The quick check needs the
+-- internet.
+
+local sLog
+
+on startup
+   put $HXTNET_OUT & "/demo.log" into sLog
+   put empty into url ("file:" & sLog)
+   try
+      go invisible stack ($HXTNET_ROOT & "/demo/hxtNetTest.hyperxtalk")
+      note "opened:" && the result
+      note "library loaded by openStack:" && ("com.hyperxtalk.library.net" is among the lines of the loadedExtensions)
+      note "version:" && field "version" of stack "hxtNetTest"
+
+      -- one request typed in by hand, to the local test server
+      set the label of button "method" of stack "hxtNetTest" to "POST"
+      put $HXTNET_BASE & "/echo" into field "url" of stack "hxtNetTest"
+      put "X-Demo: yes" into field "reqHeaders" of stack "hxtNetTest"
+      put "hello from the test stack" into field "reqBody" of stack "hxtNetTest"
+      dispatch "mouseUp" to button "send" of stack "hxtNetTest" with 1
+      waitUntilIdle 5000
+      note "echo shows the header:" && (field "respBody" of stack "hxtNetTest" contains "x-demo")
+      note "echo shows the method:" && (field "respBody" of stack "hxtNetTest" contains "POST")
+      note "response headers:" && line 1 of field "respHeaders" of stack "hxtNetTest"
+
+      -- five slow ones, cancelled
+      set the label of button "method" of stack "hxtNetTest" to "GET"
+      put $HXTNET_BASE & "/slow?ms=3000" into field "url" of stack "hxtNetTest"
+      put empty into field "reqHeaders" of stack "hxtNetTest"
+      put empty into field "reqBody" of stack "hxtNetTest"
+      dispatch "mouseUp" to button "five" of stack "hxtNetTest" with 1
+      wait 300 milliseconds with messages
+      note "clock while five run:" && field "clock" of stack "hxtNetTest"
+      dispatch "mouseUp" to button "cancel" of stack "hxtNetTest" with 1
+      note "active after cancel:" && the number of lines of hxtNetConnections()
+
+      -- the quick check, against the internet
+      put "https://example.com/" into field "url" of stack "hxtNetTest"
+      dispatch "mouseUp" to button "quick" of stack "hxtNetTest" with 1
+      waitUntilIdle 30000
+      wait 200 milliseconds with messages
+      note "quick check:" && line -1 of field "log" of stack "hxtNetTest"
+      note "---- log of the stack"
+      note field "log" of stack "hxtNetTest"
+      export snapshot from card 1 of stack "hxtNetTest" to file ($HXTNET_OUT & "/demo.png") as PNG
+      note "snapshot:" && the result
+   catch tError
+      note "ERROR" && tError
+   end try
+   note "END"
+   quit
+end startup
+
+command waitUntilIdle pLimitMs
+   local tStart
+   put the milliseconds into tStart
+   wait 50 milliseconds with messages
+   repeat while hxtNetConnections() is not empty and the milliseconds - tStart < pLimitMs
+      wait 20 milliseconds with messages
+   end repeat
+   wait 50 milliseconds with messages
+end waitUntilIdle
+
+command note pText
+   open file sLog for append
+   write pText & return to file sLog
+   close file sLog
+end note
