@@ -98,6 +98,9 @@ constant kOptSslVerifyHost is 81
 constant kOptNoSignal is 99
 constant kOptAcceptEncoding is 10102
 constant kOptTimeoutMs is 155
+constant kOptConnectTimeoutMs is 156
+constant kOptLowSpeedLimit is 19
+constant kOptLowSpeedTime is 20
 constant kOptSslOptions is 216
 constant kOptCopyPostFields is 10165
 constant kOptWriteFunction is 20011
@@ -172,6 +175,8 @@ private variable mBodyFunction as Pointer
 private variable mHeadFunction as Pointer
 
 private variable mTimeout as Number
+private variable mConnectTimeout as Number
+private variable mStallTimeout as Number
 private variable mFollowRedirects as Boolean
 private variable mVerifyPeer as Boolean
 private variable mCertificateFile as String
@@ -243,6 +248,8 @@ private handler EnsureInitialised() returns nothing
    put 0 into mLastId
    put false into mTicking
    put 0 into mTimeout
+   put 30 into mConnectTimeout
+   put 30 into mStallTimeout
    put true into mFollowRedirects
    put true into mVerifyPeer
    put "" into mCertificateFile
@@ -443,6 +450,15 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    end if
    if mTimeout > 0 then
       SetLong(tEasy, kOptTimeoutMs, the rounded of (mTimeout * 1000))
+   end if
+   if mConnectTimeout > 0 then
+      SetLong(tEasy, kOptConnectTimeoutMs, the rounded of (mConnectTimeout * 1000))
+   end if
+   if mStallTimeout > 0 then
+      -- Give up when less than a byte a second has moved for this long.
+      -- libcurl counts this in whole seconds.
+      SetLong(tEasy, kOptLowSpeedLimit, 1)
+      SetLong(tEasy, kOptLowSpeedTime, the maximum of 1 and the rounded of mStallTimeout)
    end if
 
    -- The body.  Text is sent as UTF-8, binary data as it is.  libcurl takes
@@ -807,7 +823,28 @@ end handler
 -- Settings, applied to requests started afterwards
 
 /**
-Summary: Sets the longest a request may take, in seconds. 0, the default, is no limit.
+Summary: Sets the longest a request may take to reach the server, in seconds. The default is 30; 0 is no limit.
+*/
+public handler hxtNetSetConnectTimeout(in pSeconds as Number) returns nothing
+   EnsureInitialised()
+   put pSeconds into mConnectTimeout
+end handler
+
+/**
+Summary: Sets how long a request may go without any data moving before it is given up, in whole seconds. The default is 30; 0 is no limit.
+
+Description:
+This covers a server that accepts the request and then says nothing, and a
+transfer that stops part way.  A long download is not affected as long as
+data keeps arriving.
+*/
+public handler hxtNetSetStallTimeout(in pSeconds as Number) returns nothing
+   EnsureInitialised()
+   put pSeconds into mStallTimeout
+end handler
+
+/**
+Summary: Sets the longest a whole request may take, in seconds. 0, the default, is no limit.
 */
 public handler hxtNetSetTimeout(in pSeconds as Number) returns nothing
    EnsureInitialised()

@@ -52,7 +52,9 @@ Every parameter must be given; pass `empty` for the ones you do not need.
 | `hxtNetCancel(pId)` | abandons a request; its callback is not sent |
 | `hxtNetProgress(pId)` | body bytes received so far, or -1 if not active |
 | `hxtNetConnections()` | the ids of the active requests, one per line |
-| `hxtNetSetTimeout pSeconds` | longest a request may take; 0 (default) is no limit |
+| `hxtNetSetConnectTimeout pSeconds` | longest to reach the server; default 30, 0 is no limit |
+| `hxtNetSetStallTimeout pSeconds` | longest with no data moving; default 30, 0 is no limit |
+| `hxtNetSetTimeout pSeconds` | longest a whole request may take; 0 (default) is no limit |
 | `hxtNetSetFollowRedirects pBoolean` | default true |
 | `hxtNetSetVerifyCertificates pBoolean` | default true |
 | `hxtNetSetCertificateFile pPath` | a PEM file of certificate authorities to trust; empty for the default |

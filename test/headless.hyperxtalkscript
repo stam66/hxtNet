@@ -196,6 +196,19 @@ command runTest
    check "timeout is an error", sDone[tId]["error"] is not empty and sDone[tId]["status"] is 0, sDone[tId]["error"]
    check "timeout is prompt", sDone[tId]["at"] - tStart < 1000, sDone[tId]["at"] - tStart && "ms"
    hxtNetSetTimeout 0
+
+   -- a server that goes quiet is given up; one that answers in time is not
+   hxtNetSetStallTimeout 1
+   put the milliseconds into tStart
+   put hxtNetGet(sBase & "/slow?ms=6000", empty, "netDone") into tId
+   check "stall calls back", waitFor(tId, 5000), empty
+   check "stall is an error", sDone[tId]["error"] is not empty and sDone[tId]["status"] is 0, sDone[tId]["error"]
+   check "stall is given up in time", sDone[tId]["at"] - tStart < 4000, sDone[tId]["at"] - tStart && "ms"
+   hxtNetSetStallTimeout 30
+   put hxtNetGet(sBase & "/slow?ms=1500&tag=ok", empty, "netDone") into tId
+   check "slow answer within the limit calls back", waitFor(tId, 5000), empty
+   check "slow answer within the limit arrives", sDone[tId]["body"] is "slow ok", sDone[tId]["error"]
+
    put hxtNetGet("http://127.0.0.1:9/", empty, "netDone") into tId
    check "refused calls back", waitFor(tId, 5000), empty
    check "refused is an error", sDone[tId]["error"] is not empty, sDone[tId]["error"]
