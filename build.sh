@@ -32,6 +32,7 @@ rm -rf "$PKG/code" "$PKG/resources"
 mkdir -p "$PKG/resources"
 cp -f third_party/ca/cacert.pem "$PKG/resources/cacert.pem"
 copy_lib linux-x64/libcurl.so x86_64-linux libcurl.so
+copy_lib linux-arm64/libcurl.so arm64-linux libcurl.so
 copy_lib win-x64/libcurl.dll x86_64-win32 libcurl.dll
 if command -v zip > /dev/null; then
   rm -f "build/$KIND.lce"

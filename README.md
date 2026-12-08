@@ -33,6 +33,7 @@ functions of the engine itself, nothing from a C runtime.
 |---|---|---|
 | macOS (arm64) | the system | all checks pass |
 | Linux (x86_64) | the system's `libcurl.so.4`, through a stub in the extension | all checks pass in a Docker container |
+| Linux (arm64) | the same, with an ARM stub | all checks pass (Ubuntu 26.04 VM, engine built from upstream PR 619) |
 | Windows (x86_64) | a `libcurl.dll` in the extension (curl 8.23.0, the curl project's own build) | all checks pass (Windows 11, Debug engine); HTTPS works from the test stack |
 
 Tested headless only, not yet in a stack in the IDE or in a standalone.
@@ -136,6 +137,7 @@ com.hyperxtalk.library.net.lce
   manifest.xml
   module.lcm                      the same file on every platform
   code/x86_64-linux/libcurl.so    a stub: see below
+  code/arm64-linux/libcurl.so     the same stub for ARM
   code/x86_64-win32/libcurl.dll   a real libcurl, 3.7 MB
 ```
 
@@ -144,7 +146,7 @@ extension's `code` folder for the platform it is running on, and from the
 system where there is none, which is the case on macOS.
 
 - **Linux:** systems have libcurl as `libcurl.so.4`, a name the engine does
-  not look for. `code/x86_64-linux/libcurl.so` is a 15 KB library with no
+  not look for. `code/x86_64-linux/libcurl.so` (and `code/arm64-linux`) is a small library with no
   code in it, only a dependency on `libcurl.so.4`, so loading it brings in
   the system's libcurl. `tools/build-linux-stub.sh` builds it. A system
   that has only the GnuTLS build (`libcurl-gnutls.so.4`) needs the
