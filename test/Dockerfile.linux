@@ -5,3 +5,6 @@
 FROM hxtweb-engine:latest
 USER root
 RUN apt-get update -qq && apt-get install -y -qq python3 libcurl4t64 ca-certificates > /dev/null && rm -rf /var/lib/apt/lists/*
+# The engine crashes on a file path with non-ASCII characters unless the
+# locale is UTF-8, and the tests use one.
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8

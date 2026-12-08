@@ -10,7 +10,7 @@ constant kMargin = 12
 constant kKind = "com.hyperxtalk.library.net"
 constant kCheckURL = "https://example.com/"
 
-local sStart, sLabel, sCheck, sCheckLeft, sCheckFailed, sTicks, sTickMessage
+local sStart, sLabel, sCheck, sCheckLeft, sCheckFailed, sTicks, sTickMessage, sProgress, sCheckFile
 
 on preOpenStack
    set the loc of me to the screenLoc
@@ -156,6 +156,10 @@ on netTestDone pId, pStatus, pHeaders, pBody, pError
    delete variable sLabel[pId]
 end netTestDone
 
+on netTestProgress pId, pReceived, pExpected
+   add 1 to sProgress[pId]
+end netTestProgress
+
 command netTestShowBody pBody, pError
    local tText
    if pError is not empty then
@@ -178,7 +182,33 @@ command netTestQuickCheck
    put empty into sCheck
    put 0 into sCheckLeft
    put 0 into sCheckFailed
-   netTestLog "Quick check: an HTTPS page, a refused connection and five requests at once."
+   netTestLog "Quick check: an HTTPS page, a refused connection, five requests at once and two downloads to a file."
+
+   -- a download to a file that blocks until it is done
+   local tRequest, tResult, tPassed
+   put specialFolderPath("temporary") & "/hxtNetTest-" & the milliseconds & ".html" into sCheckFile
+   put kCheckURL into tRequest["url"]
+   put sCheckFile into tRequest["file"]
+   put hxtNetSendSync(tRequest) into tResult
+   put tResult["error"] is empty and tResult["status"] is 200 and url ("binfile:" & sCheckFile) contains "Example Domain" into tPassed
+   delete file sCheckFile
+   if tPassed then
+      netTestLog "   PASS check: blocking download to a file"
+   else
+      netTestLog "   FAIL check: blocking download to a file:" && tResult["status"] && tResult["error"]
+      add 1 to sCheckFailed
+   end if
+
+   -- and one that does not, which reports its progress
+   put "netTestDone" into tRequest["callback"]
+   put "netTestProgress" into tRequest["progress"]
+   put hxtNetSend(tRequest) into tId
+   put the milliseconds into sStart[tId]
+   put "check: download to a file" into sLabel[tId]
+   put 0 into sProgress[tId]
+   netTestLog "#" & tId && "started:" && sLabel[tId]
+   netTestExpect tId, "file"
+
    put netTestStart("GET", kCheckURL, empty, empty, "check: HTTPS page") into tId
    netTestExpect tId, "https"
    put netTestStart("GET", "http://127.0.0.1:9/", empty, empty, "check: refused connection") into tId
@@ -206,6 +236,11 @@ command netTestCheckResult pId, pStatus, pBody, pError
          break
       case "refused"
          put pError is not empty into tPassed
+         break
+      case "file"
+         put pError is empty and pStatus is 200 and url ("binfile:" & sCheckFile) contains "Example Domain" and sProgress[pId] > 0 into tPassed
+         netTestLog "   progress was reported" && sProgress[pId] && "times"
+         delete file sCheckFile
          break
       case "many"
          put pError is empty and pStatus is 200 into tPassed

@@ -47,7 +47,10 @@ Every parameter must be given; pass `empty` for the ones you do not need.
 | `hxtNetPost(pURL, pHeaders, pBody, pCallback)` | starts a POST |
 | `hxtNetPut(pURL, pHeaders, pBody, pCallback)` | starts a PUT |
 | `hxtNetDelete(pURL, pHeaders, pCallback)` | starts a DELETE |
-| `hxtNetRequest(pMethod, pURL, pHeaders, pBody, pCallback)` | starts a request with any method (PATCH, HEAD, ...) |
+| `hxtNetHead(pURL, pHeaders, pCallback)` | starts a HEAD, which asks for the headers alone |
+| `hxtNetRequest(pMethod, pURL, pHeaders, pBody, pCallback)` | starts a request with any method (PATCH, ...) |
+| `hxtNetSend(pRequestArray)` | starts a request described by an array, with settings of its own (below) |
+| `hxtNetSendSync(pRequestArray)` | the same, blocking; returns the array `hxtNetRequestSync` does |
 | `hxtNetRequestSync(pMethod, pURL, pHeaders, pBody)` | blocks, and returns an array: `status`, `headers`, `body`, `error` |
 | `hxtNetCancel(pId)` | abandons a request; its callback is not sent |
 | `hxtNetProgress(pId)` | body bytes received so far, or -1 if not active |
@@ -56,6 +59,7 @@ Every parameter must be given; pass `empty` for the ones you do not need.
 | `hxtNetSetStallTimeout pSeconds` | longest with no data moving; default 30, 0 is no limit |
 | `hxtNetSetTimeout pSeconds` | longest a whole request may take; 0 (default) is no limit |
 | `hxtNetSetFollowRedirects pBoolean` | default true |
+| `hxtNetSetProxy pProxy, pNoProxy, pUsername, pPassword` | a proxy for every request; all empty for none |
 | `hxtNetSetVerifyCertificates pBoolean` | default true |
 | `hxtNetSetCertificateFile pPath` | a PEM file of certificate authorities to trust; empty for the default |
 | `hxtNetCertificateFile()` | the file in use, or empty for the system's own list |
@@ -67,9 +71,11 @@ The starting handlers return the connection id.
 - `pBody` is text (sent as UTF-8) or binary data (sent as it is). It goes out
   as `application/x-www-form-urlencoded` unless `pHeaders` has a
   `Content-Type`.
-- The callback gets `pId, pStatus, pHeaders, pBody, pError`. `pBody` is
+- The callback gets `pId, pStatus, pHeaders, pBody, pError, pInfo`. `pBody` is
   binary data. `pError` is empty unless the transfer itself failed (no
   connection, timeout); a 404 is a status, not an error.
+  `pInfo` is an array, empty unless the request asked for a file or for the
+  headers it sent.
 - At most 8 connections are open to one host at a time; further requests
   wait their turn.
 - Compressed responses (gzip, deflate) are decoded.
@@ -97,7 +103,7 @@ image, which holds the Linux engine):
 
 ```
 docker build --platform linux/amd64 -t hxtnet-test -f test/Dockerfile.linux test
-docker run --rm --platform linux/amd64 -v "$PWD":/work -e HXT_ENGINE=/opt/hxt/engine --entrypoint bash hxtnet-test -c 'cd /work && ./test/run.sh'
+docker run --rm --platform linux/amd64 -v "$PWD":/work -e HXT_ENGINE=/opt/hxt/engine -e LANG=C.UTF-8 -e LC_ALL=C.UTF-8 --entrypoint bash hxtnet-test -c 'cd /work && ./test/run.sh'
 ```
 
 ## Trying it by hand
@@ -164,14 +170,54 @@ system where there is none, which is the case on macOS.
 - libcurl hands over the response through two LCB handlers passed to it as
   C callbacks.
 
+## A request as an array
+
+`hxtNetSend` takes one array, so a request can have settings that apply to
+it alone, write its answer to a file, and report its progress:
+
+    put "https://example.com/big.zip" into tRequest["url"]
+    put specialFolderPath("documents") & "/big.zip" into tRequest["file"]
+    put "downloadProgress" into tRequest["progress"]
+    put "downloadDone" into tRequest["callback"]
+    put 120 into tRequest["stallTimeout"]
+    get hxtNetSend(tRequest)
+
+    on downloadProgress pId, pBytesReceived, pBytesExpected, pBytesSent, pBytesToSend
+       -- about ten times a second while something changes; -1 is "not known"
+    end downloadProgress
+
+    on downloadDone pId, pStatus, pHeaders, pBody, pError, pInfo
+       -- pInfo["file"] is the path if the file was written
+    end downloadDone
+
+| Key | Meaning |
+|---|---|
+| `url` | needed; everything else is optional |
+| `method` | default GET, or POST when there is a body |
+| `headers`, `body`, `callback` | as for `hxtNetRequest` |
+| `uploadFile` | path of a file to send as the body (read into memory first) |
+| `file` | path to write the response body to, as it arrives |
+| `progress` | message to send as the transfer goes on |
+| `sentHeaders` | true to get the headers that were sent, in `pInfo["sentHeaders"]` |
+| `timeout`, `connectTimeout`, `stallTimeout` | seconds, for this request |
+| `followRedirects`, `verifyCertificates` | true or false, for this request |
+| `certificateFile` | certificate authorities for this request |
+| `proxy`, `noProxy`, `proxyUsername`, `proxyPassword` | a proxy for this request |
+| `username`, `password` | for a server that asks for them |
+
+With `file`, the callback's `pBody` is empty. If the server answers with an
+error status the file is not touched and `pBody` has the server's answer; if
+the transfer fails part way, or is cancelled, the part file is removed.
+
 ## What is left
 
 - **Windows:** a standalone, to confirm the certificate list goes with it; a
   network with its own root certificate in the Windows store.
-- Download straight to a file, upload from a file, and upload progress.
-- A message when a request makes progress, instead of asking with
-  `hxtNetProgress`.
-- Per-request settings (the settings now apply to every request started
-  afterwards), authentication helpers, proxies, cookies.
+- **Windows:** the file, progress, proxy and array handlers of 0.2.3 are
+  tested on macOS and Linux only; the test stack's Quick check covers the
+  two file downloads.
+- Uploading a file without reading it into memory first; resuming a
+  download; cookies.
+- FTP, SFTP and SMTP, which libcurl can do where it was built with them.
 - Trying it in the IDE and in a standalone, on each platform.
 - ARM builds of Linux and Windows would each need their own `code` folder.

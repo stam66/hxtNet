@@ -39,6 +39,26 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, bytes(range(256)) * 4096)
         elif url.path == "/gzip":
             self.reply(200, gzip.compress(b"compressed text " * 100), {"Content-Encoding": "gzip"})
+        elif url.path == "/count":
+            import hashlib
+            self.reply(200, ("%d %s" % (len(body), hashlib.md5(body).hexdigest())).encode())
+        elif url.path == "/drip":
+            # a body that arrives in pieces, so that progress can be watched
+            self.send_response(200)
+            self.send_header("Content-Length", "100000")
+            self.end_headers()
+            for i in range(5):
+                self.wfile.write(bytes([65 + i]) * 20000)
+                self.wfile.flush()
+                time.sleep(0.25)
+        elif url.path == "/cut":
+            # promises more than it sends, then hangs up
+            self.send_response(200)
+            self.send_header("Content-Length", "100000")
+            self.end_headers()
+            self.wfile.write(b"x" * 30000)
+            self.wfile.flush()
+            self.close_connection = True
         elif url.path == "/utf8":
             self.reply(200, "café αβγ".encode("utf-8"), {"Content-Type": "text/plain; charset=utf-8"})
         else:

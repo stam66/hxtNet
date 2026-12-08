@@ -5,7 +5,7 @@ script "hxtNetHeadlessTest"
 --   HXTNET_OUT   folder for the log
 --   HXTNET_BASE  the test server, e.g. http://127.0.0.1:54321
 
-local sLog, sFailures, sDone, sBase
+local sLog, sFailures, sDone, sBase, sProgress
 
 on startup
    put $HXTNET_OUT & "/headless.log" into sLog
@@ -49,13 +49,22 @@ function codeFolder
 end codeFolder
 
 -- Every callback stores what it was given under its connection id.
-on netDone pId, pStatus, pHeaders, pBody, pError
+on netDone pId, pStatus, pHeaders, pBody, pError, pInfo
+   put pInfo into sDone[pId]["info"]
    put pStatus into sDone[pId]["status"]
    put pHeaders into sDone[pId]["headers"]
    put pBody into sDone[pId]["body"]
    put pError into sDone[pId]["error"]
    put the milliseconds into sDone[pId]["at"]
 end netDone
+
+on netProgress pId, pReceived, pExpected, pSent, pToSend
+   add 1 to sProgress[pId]["count"]
+   put pReceived & "/" & pExpected & " " after sProgress[pId]["seen"]
+   put pReceived into sProgress[pId]["received"]
+   put pExpected into sProgress[pId]["expected"]
+   put pSent into sProgress[pId]["sent"]
+end netProgress
 
 -- Waits, handling messages, until every id in the list has called back.
 function waitFor pIds, pLimitMs
@@ -223,6 +232,141 @@ command runTest
    check "sync error", tResult["error"] is empty, tResult["error"]
    put hxtNetRequestSync("GET", "http://127.0.0.1:9/", empty, empty) into tResult
    check "sync refused", tResult["error"] is not empty and tResult["status"] is 0, tResult["error"]
+
+   -- a request given as an array, with settings of its own
+   local tRequest, tFile, tBig, tUpload
+   put empty into tRequest
+   put sBase & "/echo" into tRequest["url"]
+   put "X-Array: yes" into tRequest["headers"]
+   put "array body" into tRequest["body"]
+   put "netDone" into tRequest["callback"]
+   put true into tRequest["sentHeaders"]
+   put "stam" into tRequest["username"]
+   put "secret" into tRequest["password"]
+   put hxtNetSend(tRequest) into tId
+   check "array request calls back", waitFor(tId, 5000), empty
+   check "array request defaults to POST with a body", sDone[tId]["body"] contains quote & "POST" & quote, sDone[tId]["body"]
+   check "array request sends its header", sDone[tId]["body"] contains quote & "x-array" & quote, empty
+   check "array request sends the name and password", sDone[tId]["body"] contains "Basic " & base64Encode("stam:secret"), empty
+   check "sent headers are given", sDone[tId]["info"]["sentHeaders"] contains "X-Array: yes" and sDone[tId]["info"]["sentHeaders"] begins with "POST /echo", line 1 of sDone[tId]["info"]["sentHeaders"]
+
+   put empty into tRequest
+   put sBase & "/redirect" into tRequest["url"]
+   put false into tRequest["followRedirects"]
+   put "netDone" into tRequest["callback"]
+   put hxtNetSend(tRequest) into tId
+   put hxtNetGet(sBase & "/redirect", empty, "netDone") into item 2 of tId
+   check "per-request redirect setting calls back", waitFor(tId, 5000), empty
+   check "that request alone is not redirected", sDone[item 1 of tId]["status"] is 302 and sDone[item 2 of tId]["status"] is 200, sDone[item 1 of tId]["status"] && sDone[item 2 of tId]["status"]
+
+   put empty into tRequest
+   put sBase & "/slow?ms=3000" into tRequest["url"]
+   put "0.3" into tRequest["timeout"]
+   put "netDone" into tRequest["callback"]
+   put the milliseconds into tStart
+   put hxtNetSend(tRequest) into tId
+   check "per-request timeout calls back", waitFor(tId, 5000), empty
+   check "per-request timeout is an error, and prompt", sDone[tId]["error"] is not empty and sDone[tId]["at"] - tStart < 1500, sDone[tId]["error"]
+
+   put hxtNetHead(sBase & "/hello", empty, "netDone") into tId
+   check "head calls back", waitFor(tId, 5000), empty
+   check "head has headers and no body", sDone[tId]["status"] is 200 and sDone[tId]["headers"] contains "X-Test" and sDone[tId]["body"] is empty, sDone[tId]["status"]
+
+   -- a proxy: the test server answers a request for another host
+   put empty into tRequest
+   put "http://elsewhere.invalid/echo" into tRequest["url"]
+   put sBase into tRequest["proxy"]
+   put "pat" into tRequest["proxyUsername"]
+   put "pw" into tRequest["proxyPassword"]
+   put "netDone" into tRequest["callback"]
+   put hxtNetSend(tRequest) into tId
+   check "proxy calls back", waitFor(tId, 5000), empty
+   check "request went through the proxy", sDone[tId]["status"] is 200 and sDone[tId]["body"] contains "elsewhere.invalid", sDone[tId]["status"] && sDone[tId]["error"]
+   check "proxy was given the name and password", sDone[tId]["body"] contains "Basic " & base64Encode("pat:pw"), empty
+   hxtNetSetProxy sBase, "127.0.0.1", empty, empty
+   put hxtNetGet("http://elsewhere.invalid/hello", empty, "netDone") into tId
+   put hxtNetGet(sBase & "/hello", empty, "netDone") into item 2 of tId
+   check "proxy for all requests calls back", waitFor(tId, 5000), empty
+   check "proxy for all requests", sDone[item 1 of tId]["body"] is "hello" and sDone[item 2 of tId]["body"] is "hello", sDone[item 1 of tId]["error"]
+   hxtNetSetProxy empty, empty, empty, empty
+   put hxtNetGet("http://elsewhere.invalid/hello", empty, "netDone") into tId
+   check "no proxy again calls back", waitFor(tId, 10000), empty
+   check "no proxy again", sDone[tId]["error"] is not empty, sDone[tId]["error"]
+
+   -- response to a file, in a folder with awkward characters in its name
+   put $HXTNET_OUT & "/files tést ελ" into tFile
+   if there is not a folder tFile then create folder tFile
+   put tFile & "/big.bin" into tFile
+   delete file tFile
+   put empty into tRequest
+   put sBase & "/big" into tRequest["url"]
+   put tFile into tRequest["file"]
+   put "netDone" into tRequest["callback"]
+   put "netProgress" into tRequest["progress"]
+   put hxtNetSend(tRequest) into tId
+   check "download to a file calls back", waitFor(tId, 10000), empty
+   put url ("binfile:" & tFile) into tBig
+   check "download to a file: status and empty body", sDone[tId]["status"] is 200 and sDone[tId]["body"] is empty and sDone[tId]["error"] is empty, sDone[tId]["status"] && sDone[tId]["error"]
+   check "download to a file: told the path", sDone[tId]["info"]["file"] is tFile, sDone[tId]["info"]["file"]
+   check "download to a file: size", the number of bytes in tBig is 1048576, the number of bytes in tBig
+   check "download to a file: content", byteToNum(byte 1 of tBig) is 0 and byteToNum(byte 256 of tBig) is 255 and byteToNum(byte 1048576 of tBig) is 255 and byteToNum(byte 70000 of tBig) is 69999 mod 256, empty
+   check "download to a file: final progress", sProgress[tId]["received"] is 1048576 and sProgress[tId]["expected"] is 1048576, sProgress[tId]["received"] && sProgress[tId]["expected"]
+
+   put "keep me" into url ("binfile:" & tFile)
+   put sBase & "/status?code=404" into tRequest["url"]
+   put hxtNetSend(tRequest) into tId
+   check "error to a file calls back", waitFor(tId, 5000), empty
+   check "error to a file: body given, file untouched", sDone[tId]["status"] is 404 and sDone[tId]["body"] is "status body" and url ("binfile:" & tFile) is "keep me" and sDone[tId]["info"]["file"] is empty, sDone[tId]["status"] && sDone[tId]["body"]
+
+   put sBase & "/cut" into tRequest["url"]
+   put hxtNetSend(tRequest) into tId
+   check "cut-off download calls back", waitFor(tId, 5000), empty
+   check "cut-off download: error, and no part file left", sDone[tId]["error"] is not empty and there is not a file tFile, sDone[tId]["error"]
+
+   put sBase & "/slow?ms=400" into tRequest["url"]
+   put $HXTNET_OUT & "/no such folder/x.bin" into tRequest["file"]
+   put hxtNetSend(tRequest) into tId
+   check "file that cannot be written calls back", waitFor(tId, 5000), empty
+   check "file that cannot be written is an error", sDone[tId]["error"] contains "Could not write", sDone[tId]["error"]
+
+   put empty into tRequest
+   put sBase & "/big" into tRequest["url"]
+   put tFile into tRequest["file"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "blocking download to a file", tResult["status"] is 200 and tResult["error"] is empty and tResult["file"] is tFile and url ("binfile:" & tFile) is tBig, tResult["status"] && tResult["error"]
+
+   -- progress while a body arrives in pieces
+   put empty into tRequest
+   put sBase & "/drip" into tRequest["url"]
+   put "netDone" into tRequest["callback"]
+   put "netProgress" into tRequest["progress"]
+   put hxtNetSend(tRequest) into tId
+   check "progress: request calls back", waitFor(tId, 10000), empty
+   check "progress: told several times, ending at the whole", sProgress[tId]["count"] >= 3 and sProgress[tId]["received"] is 100000 and sProgress[tId]["expected"] is 100000, sProgress[tId]["count"] && "times:" && sProgress[tId]["seen"]
+   check "progress: body is whole", the number of bytes in sDone[tId]["body"] is 100000, the number of bytes in sDone[tId]["body"]
+
+   -- a file as the body
+   put empty into tRequest
+   put sBase & "/count" into tRequest["url"]
+   put tFile into tRequest["uploadFile"]
+   put "PUT" into tRequest["method"]
+   put "netDone" into tRequest["callback"]
+   put "netProgress" into tRequest["progress"]
+   put hxtNetSend(tRequest) into tId
+   check "upload a file calls back", waitFor(tId, 10000), empty
+   local tDigest
+   put md5Digest(tBig) into tDigest
+   get binaryDecode("H*", tDigest, tDigest)
+   check "upload a file: arrived whole", sDone[tId]["body"] is "1048576" && tDigest, sDone[tId]["body"] && sDone[tId]["error"]
+   check "upload a file: progress counts what was sent", sProgress[tId]["sent"] is 1048576, sProgress[tId]["sent"]
+   put tFile & ".missing" into tRequest["uploadFile"]
+   try
+      put hxtNetSend(tRequest) into tId
+      check "upload of a missing file is refused", false, tId
+   catch tError
+      check "upload of a missing file is refused", true, empty
+   end try
+   delete file tFile
 
    -- many small requests: nothing leaks into each other
    put empty into tIds

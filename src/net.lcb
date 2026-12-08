@@ -33,12 +33,13 @@ library com.hyperxtalk.library.net
 use com.livecode.foreign
 use com.livecode.engine
 use com.livecode.system
+use com.livecode.typeconvert
 use com.livecode.byte
 use com.livecode.math
 
 metadata title is "Net"
 metadata author is "Stam Kapetanakis"
-metadata version is "0.2.2"
+metadata version is "0.2.3"
 
 --------------------------------------------------------------------------------
 -- libcurl.  The engine loads "libcurl" from the extension's code folder
@@ -76,6 +77,8 @@ private foreign handler curl_multi_remove_handle(in pMulti as Pointer, in pEasy 
    binds to "c:libcurl>curl_multi_remove_handle"
 private foreign handler curl_multi_perform(in pMulti as Pointer, out rRunning as CInt) returns CInt \
    binds to "c:libcurl>curl_multi_perform"
+private foreign handler curl_multi_poll(in pMulti as Pointer, in pExtra as optional Pointer, in pCount as CUInt, in pTimeout as CInt, in pNumber as optional Pointer) returns CInt \
+   binds to "c:libcurl>curl_multi_poll"
 private foreign handler curl_multi_info_read(in pMulti as Pointer, out rLeft as CInt) returns optional Pointer \
    binds to "c:libcurl>curl_multi_info_read"
 
@@ -104,9 +107,27 @@ constant kOptLowSpeedTime is 20
 constant kOptSslOptions is 216
 constant kOptCopyPostFields is 10165
 constant kOptWriteFunction is 20011
+constant kOptProxy is 10004
+constant kOptPostFields is 10015
+constant kOptVerbose is 41
+constant kOptDebugData is 10095
+constant kOptDebugFunction is 20094
+constant kOptUsername is 10173
+constant kOptPassword is 10174
+constant kOptProxyUsername is 10175
+constant kOptProxyPassword is 10176
+constant kOptNoProxy is 10177
 constant kOptHeaderFunction is 20079
 
 constant kInfoResponseCode is 2097154
+-- These give a curl_off_t, which is 8 bytes everywhere.
+constant kInfoSizeUpload is 6291463
+constant kInfoSizeDownload is 6291464
+constant kInfoLengthDownload is 6291471
+constant kInfoLengthUpload is 6291472
+
+-- CURLINFO_HEADER_OUT, as the debug callback is told it
+constant kDebugHeaderOut is 2
 
 -- CURLSSLOPT_NATIVE_CA
 constant kSslOptNativeCA is 16
@@ -173,6 +194,15 @@ private variable mTicking as Boolean
 private variable mScratch as Pointer
 private variable mBodyFunction as Pointer
 private variable mHeadFunction as Pointer
+private variable mDebugFunction as Pointer
+private variable mSentChunks as Array
+private variable mSyncMulti as optional Pointer
+private variable mWatched as Integer
+private variable mPolls as Integer
+private variable mProxy as String
+private variable mNoProxy as String
+private variable mProxyUsername as String
+private variable mProxyPassword as String
 
 private variable mTimeout as Number
 private variable mConnectTimeout as Number
@@ -222,6 +252,23 @@ private handler OnHeaderData(in pBytes as Pointer, in pSize as UIntSize, in pCou
    return pSize * pCount
 end handler
 
+-- libcurl calls this with what it sends and receives, when a request asks
+-- for the headers it sent.  Only those are kept.
+private handler OnDebugData(in pEasy as Pointer, in pType as CInt, in pBytes as Pointer, in pSize as UIntSize, in pUser as UIntPtr) returns CInt
+   if pType is kDebugHeaderOut then
+      variable tKey as String
+      put TransferKey(pUser) into tKey
+      if tKey is among the keys of mSentChunks then
+         variable tChunk as Data
+         unsafe
+            MCDataCreateWithBytes(pBytes, pSize, tChunk)
+         end unsafe
+         push tChunk onto mSentChunks[tKey]
+      end if
+   end if
+   return 0
+end handler
+
 private handler EnsureInitialised() returns nothing
    if mInitialised then
       return
@@ -232,6 +279,7 @@ private handler EnsureInitialised() returns nothing
       MCMemoryAllocate(16, mScratch)
       MCHandlerGetFunctionPtr(OnBodyData, mBodyFunction)
       MCHandlerGetFunctionPtr(OnHeaderData, mHeadFunction)
+      MCHandlerGetFunctionPtr(OnDebugData, mDebugFunction)
    end unsafe
    if mMulti is nothing then
       throw "net: could not start libcurl"
@@ -244,7 +292,15 @@ private handler EnsureInitialised() returns nothing
    put the empty array into mTransfers
    put the empty array into mBodyChunks
    put the empty array into mHeadChunks
+   put the empty array into mSentChunks
    put the empty array into mIdByHandle
+   put nothing into mSyncMulti
+   put 0 into mWatched
+   put 0 into mPolls
+   put "" into mProxy
+   put "" into mNoProxy
+   put "" into mProxyUsername
+   put "" into mProxyPassword
    put 0 into mLastId
    put false into mTicking
    put 0 into mTimeout
@@ -345,27 +401,110 @@ private unsafe handler SetBlob(in pEasy as Pointer, in pOption as Integer, in pD
    curl_easy_setopt(pEasy, pOption, tBlobBytes)
 end handler
 
+-- Whether there is a file at pPath.  The engine is asked, in script, because
+-- it can open a file whatever characters its path has.
+private handler FileExists(in pPath as String) returns Boolean
+   variable tExists as optional any
+   execute script "return there is a file param(1)" with [pPath]
+   put the result into tExists
+   return tExists is true or tExists is "true"
+end handler
+
+-- The contents of a file, or the empty data if it cannot be read.
+private unsafe handler FileContents(in pPath as String) returns Data
+   variable tData as Data
+   put the empty data into tData
+   variable tContents as optional any
+   execute script "return url (\qbinfile:\q & param(1))" with [pPath]
+   put the result into tContents
+   if tContents is a data then
+      put tContents into tData
+   else if tContents is a string then
+      variable tString as String
+      put tContents into tString
+      if tString is not "" then
+         MCStringEncode(tString, kEncodingNative, false, tData)
+      end if
+   end if
+   return tData
+end handler
+
 -- The contents of a certificate file, or the empty data if it cannot be
 -- read.  The engine reads it, because the engine can open a file whatever
 -- characters its path has and the libcurl shipped for Windows may not.
 private unsafe handler CertificateData(in pPath as String) returns Data
    if pPath is not mCertificatePath then
       put pPath into mCertificatePath
-      put the empty data into mCertificateData
-      variable tContents as optional any
-      execute script "return url (\qbinfile:\q & param(1))" with [pPath]
-      put the result into tContents
-      if tContents is a data then
-         put tContents into mCertificateData
-      else if tContents is a string then
+      put FileContents(pPath) into mCertificateData
+   end if
+   return mCertificateData
+end handler
+
+-- A request's own settings come from script as an array, whose values may
+-- be text whatever they stand for.  These read one, or give the default.
+private handler SettingText(in pSettings as Array, in pKey as String, in pDefault as String) returns String
+   if pKey is among the keys of pSettings then
+      variable tValue as optional any
+      put pSettings[pKey] into tValue
+      if tValue is a string then
+         return tValue
+      else if tValue is a number then
+         variable tNumber as Number
+         put tValue into tNumber
+         return tNumber formatted as string
+      end if
+   end if
+   return pDefault
+end handler
+
+private handler SettingNumber(in pSettings as Array, in pKey as String, in pDefault as Number) returns Number
+   if pKey is among the keys of pSettings then
+      variable tValue as optional any
+      put pSettings[pKey] into tValue
+      if tValue is a number then
+         return tValue
+      else if tValue is a string then
          variable tString as String
-         put tContents into tString
-         if tString is not "" then
-            MCStringEncode(tString, kEncodingNative, false, mCertificateData)
+         put tValue into tString
+         variable tParsed as optional Number
+         put tString parsed as number into tParsed
+         if tParsed is not nothing then
+            return tParsed
          end if
       end if
    end if
-   return mCertificateData
+   return pDefault
+end handler
+
+private handler SettingBoolean(in pSettings as Array, in pKey as String, in pDefault as Boolean) returns Boolean
+   if pKey is among the keys of pSettings then
+      variable tValue as optional any
+      put pSettings[pKey] into tValue
+      if tValue is a boolean then
+         return tValue
+      else if tValue is a string then
+         variable tString as String
+         put the lower of tValue into tString
+         if tString is "true" then
+            return true
+         else if tString is "false" then
+            return false
+         end if
+      end if
+   end if
+   return pDefault
+end handler
+
+-- A copy of an array from script with its keys in lower case, so that
+-- "connectTimeout" and "connecttimeout" are the same setting.
+private handler LowerKeys(in pArray as Array) returns Array
+   variable tResult as Array
+   variable tKey as String
+   put the empty array into tResult
+   repeat for each key tKey in pArray
+      put pArray[tKey] into tResult[the lower of tKey]
+   end repeat
+   return tResult
 end handler
 
 -- The path of the certificate list in the extension's resources folder, or
@@ -378,10 +517,7 @@ private handler BundledCertificates() returns String
       if tFolder is not nothing then
          variable tPath as String
          put tFolder & "/cacert.pem" into tPath
-         variable tExists as optional any
-         execute script "return there is a file param(1)" with [tPath]
-         put the result into tExists
-         if tExists is true or tExists is "true" then
+         if FileExists(tPath) then
             put tPath into mBundledCertificates
          end if
       end if
@@ -391,7 +527,7 @@ end handler
 
 -- Makes a libcurl handle for a request and registers it under a new
 -- connection id, which is returned.
-private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any) returns Integer
+private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any, in pSettings as Array) returns Integer
    EnsureInitialised()
 
    variable tEasyOrNothing as optional Pointer
@@ -420,7 +556,7 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    SetString(tEasy, kOptUserAgent, "hxtNet/0.2")
    SetString(tEasy, kOptAcceptEncoding, "")
    SetLong(tEasy, kOptNoSignal, 1)
-   if mFollowRedirects then
+   if SettingBoolean(pSettings, "followredirects", mFollowRedirects) then
       SetLong(tEasy, kOptFollowLocation, 1)
    end if
    -- Which certificate authorities to trust.  macOS and Linux have their
@@ -429,7 +565,7 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    -- already needed, so there it gets the list that comes with this
    -- extension as well as what Windows has.
    variable tCertificates as String
-   put mCertificateFile into tCertificates
+   put SettingText(pSettings, "certificatefile", mCertificateFile) into tCertificates
    if tCertificates is "" and the operating system is "windows" then
       SetLong(tEasy, kOptSslOptions, kSslOptNativeCA)
       put BundledCertificates() into tCertificates
@@ -444,21 +580,63 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
          SetString(tEasy, kOptCaInfo, tCertificates)
       end if
    end if
-   if not mVerifyPeer then
+   if not SettingBoolean(pSettings, "verifycertificates", mVerifyPeer) then
       SetLong(tEasy, kOptSslVerifyPeer, 0)
       SetLong(tEasy, kOptSslVerifyHost, 0)
    end if
-   if mTimeout > 0 then
-      SetLong(tEasy, kOptTimeoutMs, the rounded of (mTimeout * 1000))
+
+   variable tTimeout as Number
+   put SettingNumber(pSettings, "timeout", mTimeout) into tTimeout
+   if tTimeout > 0 then
+      SetLong(tEasy, kOptTimeoutMs, the rounded of (tTimeout * 1000))
    end if
-   if mConnectTimeout > 0 then
-      SetLong(tEasy, kOptConnectTimeoutMs, the rounded of (mConnectTimeout * 1000))
+   put SettingNumber(pSettings, "connecttimeout", mConnectTimeout) into tTimeout
+   if tTimeout > 0 then
+      SetLong(tEasy, kOptConnectTimeoutMs, the rounded of (tTimeout * 1000))
    end if
-   if mStallTimeout > 0 then
+   put SettingNumber(pSettings, "stalltimeout", mStallTimeout) into tTimeout
+   if tTimeout > 0 then
       -- Give up when less than a byte a second has moved for this long.
       -- libcurl counts this in whole seconds.
       SetLong(tEasy, kOptLowSpeedLimit, 1)
-      SetLong(tEasy, kOptLowSpeedTime, the maximum of 1 and the rounded of mStallTimeout)
+      SetLong(tEasy, kOptLowSpeedTime, the maximum of 1 and the rounded of tTimeout)
+   end if
+
+   -- A proxy, and the name and password for it and for the server.
+   variable tText as String
+   put SettingText(pSettings, "proxy", mProxy) into tText
+   if tText is not "" then
+      SetString(tEasy, kOptProxy, tText)
+      put SettingText(pSettings, "noproxy", mNoProxy) into tText
+      if tText is not "" then
+         SetString(tEasy, kOptNoProxy, tText)
+      end if
+      put SettingText(pSettings, "proxyusername", mProxyUsername) into tText
+      if tText is not "" then
+         SetString(tEasy, kOptProxyUsername, tText)
+         SetString(tEasy, kOptProxyPassword, SettingText(pSettings, "proxypassword", mProxyPassword))
+      end if
+   end if
+   put SettingText(pSettings, "username", "") into tText
+   if tText is not "" then
+      SetString(tEasy, kOptUsername, tText)
+      SetString(tEasy, kOptPassword, SettingText(pSettings, "password", ""))
+   end if
+
+   -- Where the response body is to go, and what to tell the caller.
+   put SettingText(pSettings, "file", "") into tText
+   if tText is not "" then
+      put tText into tTransfer["file"]
+      put "new" into tTransfer["fileState"]
+   end if
+   put SettingText(pSettings, "progress", "") into tTransfer["progress"]
+   put "" into tTransfer["progressSeen"]
+   if SettingBoolean(pSettings, "sentheaders", false) then
+      put true into tTransfer["wantsSent"]
+      put [] into mSentChunks[TransferKey(mLastId)]
+      SetPointer(tEasy, kOptDebugFunction, mDebugFunction)
+      SetNumberAsPointer(tEasy, kOptDebugData, mLastId)
+      SetLong(tEasy, kOptVerbose, 1)
    end if
 
    -- The body.  Text is sent as UTF-8, binary data as it is.  libcurl takes
@@ -476,7 +654,14 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    put tBody is not the empty data into tHasBody
    if tHasBody then
       SetLong(tEasy, kOptPostFieldSize, MCDataGetLength(tBody))
-      SetPointer(tEasy, kOptCopyPostFields, MCDataGetBytePtr(tBody))
+      if "uploadfile" is among the keys of pSettings then
+         -- A file can be large: libcurl sends it from our copy, which is
+         -- kept with the transfer, and does not take another.
+         put tBody into tTransfer["uploadData"]
+         SetPointer(tEasy, kOptPostFields, MCDataGetBytePtr(tBody))
+      else
+         SetPointer(tEasy, kOptCopyPostFields, MCDataGetBytePtr(tBody))
+      end if
    end if
 
    if tMethod is "HEAD" then
@@ -520,7 +705,120 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    put [] into mBodyChunks[tKey]
    put [] into mHeadChunks[tKey]
    put tKey into mIdByHandle[HandleKey(tEasy)]
+   if "file" is among the keys of tTransfer or tTransfer["progress"] is not "" then
+      add 1 to mWatched
+   end if
    return mLastId
+end handler
+
+-- One of libcurl's byte counts for a transfer, or -1 if it is not known.
+private unsafe handler TransferCount(in pEasy as Pointer, in pInfo as Integer) returns Integer
+   variable tBytes as Data
+   curl_easy_getinfo(pEasy, pInfo, mScratch)
+   MCDataCreateWithBytes(mScratch, 8, tBytes)
+   if the code of (byte 8 of tBytes) >= 128 then
+      return -1
+   end if
+   return NumberFromBytes(tBytes, 1, 6)
+end handler
+
+private unsafe handler TransferStatus(in pEasy as Pointer) returns Integer
+   -- The status is a C long: 4 bytes on Windows and 8 elsewhere, of which
+   -- the first 4 are enough.
+   variable tStatusBytes as Data
+   curl_easy_getinfo(pEasy, kInfoResponseCode, mScratch)
+   MCDataCreateWithBytes(mScratch, 4, tStatusBytes)
+   return NumberFromBytes(tStatusBytes, 1, 4)
+end handler
+
+-- Writes what has arrived of a response that is to go to a file.  The file
+-- is written by the engine, in script.  It is opened when the first of the
+-- body arrives, and only if the server answered with success: the body of
+-- an error is kept for the caller instead, and the file is not touched.
+private unsafe handler FlushToFile(in pKey as String, in pFinal as Boolean) returns nothing
+   variable tState as String
+   put mTransfers[pKey]["fileState"] into tState
+   if tState is "kept" or tState is "failed" then
+      return
+   end if
+   variable tChunks as List
+   put mBodyChunks[pKey] into tChunks
+   if the number of elements in tChunks is 0 and not pFinal then
+      return
+   end if
+
+   variable tPath as String
+   put mTransfers[pKey]["file"] into tPath
+   variable tOutcome as optional any
+   if tState is "new" then
+      variable tStatus as Integer
+      put TransferStatus(mTransfers[pKey]["easy"]) into tStatus
+      if tStatus < 200 or tStatus >= 300 then
+         if pFinal or tStatus is not 0 then
+            put "kept" into mTransfers[pKey]["fileState"]
+         end if
+         return
+      end if
+      execute script "open file param(1) for binary write; return the result" with [tPath]
+      put the result into tOutcome
+      if tOutcome is a string and tOutcome is not "" then
+         put "failed" into mTransfers[pKey]["fileState"]
+         return
+      end if
+      put "open" into mTransfers[pKey]["fileState"]
+   end if
+
+   if the number of elements in tChunks > 0 then
+      execute script "write param(2) to file param(1); return the result" with [tPath, JoinChunks(tChunks)]
+      put the result into tOutcome
+      put [] into mBodyChunks[pKey]
+      if tOutcome is a string and tOutcome is not "" then
+         execute script "close file param(1)" with [tPath]
+         put "failed" into mTransfers[pKey]["fileState"]
+      end if
+   end if
+end handler
+
+-- Tells the caller how far a transfer has got, if it asked to be told and
+-- there is something new to tell.
+private unsafe handler ReportProgress(in pKey as String) returns nothing
+   variable tTransfer as Array
+   put mTransfers[pKey] into tTransfer
+   if tTransfer["progress"] is "" or "caller" is not among the keys of tTransfer then
+      return
+   end if
+   variable tEasy as Pointer
+   put tTransfer["easy"] into tEasy
+   variable tCounts as List
+   put [tTransfer["id"], TransferCount(tEasy, kInfoSizeDownload), TransferCount(tEasy, kInfoLengthDownload), \
+         TransferCount(tEasy, kInfoSizeUpload), TransferCount(tEasy, kInfoLengthUpload)] into tCounts
+   variable tSeen as String
+   variable tCount as Integer
+   put "" into tSeen
+   repeat for each element tCount in tCounts
+      put tCount formatted as string & "," after tSeen
+   end repeat
+   if tSeen is tTransfer["progressSeen"] then
+      return
+   end if
+   put tSeen into mTransfers[pKey]["progressSeen"]
+   post tTransfer["progress"] to tTransfer["caller"] with tCounts
+end handler
+
+-- Looks after the transfers that write to a file or report progress.
+private unsafe handler ServiceWatched(in pReport as Boolean) returns nothing
+   if mWatched is 0 then
+      return
+   end if
+   variable tKey as String
+   repeat for each key tKey in mTransfers
+      if "file" is among the keys of mTransfers[tKey] then
+         FlushToFile(tKey, false)
+      end if
+      if pReport then
+         ReportProgress(tKey)
+      end if
+   end repeat
 end handler
 
 private handler JoinChunks(in pChunks as List) returns Data
@@ -535,18 +833,13 @@ end handler
 
 -- Reads the outcome of a finished (or abandoned) transfer, forgets it and
 -- releases everything it held.
-private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, out rStatus as Integer, out rHeaders as String, out rBody as Data, out rError as String) returns Array
+private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, in pAbandoned as Boolean, out rStatus as Integer, out rHeaders as String, out rBody as Data, out rError as String) returns Array
    variable tTransfer as Array
    put mTransfers[pKey] into tTransfer
    variable tEasy as Pointer
    put tTransfer["easy"] into tEasy
 
-   -- The status is a C long: 4 bytes on Windows and 8 elsewhere, of which
-   -- the first 4 are enough.
-   variable tStatusBytes as Data
-   curl_easy_getinfo(tEasy, kInfoResponseCode, mScratch)
-   MCDataCreateWithBytes(mScratch, 4, tStatusBytes)
-   put NumberFromBytes(tStatusBytes, 1, 4) into rStatus
+   put TransferStatus(tEasy) into rStatus
 
    put "" into rError
    if pCode is not 0 then
@@ -560,6 +853,51 @@ private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, ou
          put " (" & tDetail & ")" after rError
       end if
    end if
+
+   -- What the callback is told besides the response.
+   variable tInfo as Array
+   put the empty array into tInfo
+
+   -- A response that went to a file: write the last of it and close the
+   -- file.  A file that is not whole is removed.
+   if "file" is among the keys of tTransfer then
+      variable tPath as String
+      put tTransfer["file"] into tPath
+      if not pAbandoned and pCode is 0 then
+         FlushToFile(pKey, true)
+      end if
+      variable tState as String
+      put mTransfers[pKey]["fileState"] into tState
+      if tState is "open" then
+         execute script "close file param(1)" with [tPath]
+         if pAbandoned or pCode is not 0 then
+            execute script "delete file param(1)" with [tPath]
+         else
+            put tPath into tInfo["file"]
+         end if
+      else if tState is "failed" then
+         execute script "delete file param(1)" with [tPath]
+         if rError is "" then
+            put "Could not write the file " & tPath into rError
+         end if
+      end if
+      subtract 1 from mWatched
+   else if tTransfer["progress"] is not "" then
+      subtract 1 from mWatched
+   end if
+
+   if "wantsSent" is among the keys of tTransfer then
+      variable tSentBytes as Data
+      variable tSent as String
+      put JoinChunks(mSentChunks[pKey]) into tSentBytes
+      put "" into tSent
+      if tSentBytes is not the empty data then
+         MCStringDecode(tSentBytes, kEncodingNative, false, tSent)
+      end if
+      put tSent into tInfo["sentHeaders"]
+      delete mSentChunks[pKey]
+   end if
+   put tInfo into tTransfer["info"]
 
    put JoinChunks(mBodyChunks[pKey]) into rBody
    put "" into rHeaders
@@ -615,17 +953,93 @@ A body is sent with the Content-Type application/x-www-form-urlencoded unless
 pHeaders gives another.
 */
 public handler hxtNetRequest(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any, in pCallback as String) returns Integer
-   variable tCaller as ScriptObject
-   put the caller into tCaller
+   return StartRequest(the caller, pMethod, pURL, pHeaders, pBody, pCallback, the empty array)
+end handler
 
+/**
+Summary: Starts a request described by an array, which can carry settings for that request alone.
+
+Parameters:
+pRequest: An array. "url" is needed; the rest are optional.
+
+Returns: The connection id, an integer.
+
+Description:
+The request itself:
+
+- "method": the HTTP method; the default is GET, or POST if there is a body
+- "url"
+- "headers": request headers, one "Name: value" per line
+- "body": the request body
+- "uploadFile": the path of a file to send as the body
+- "callback": the message to send when the request finishes
+
+Where the response goes:
+
+- "file": the path of a file to write the response body to, as it arrives.
+  The callback's pBody is then empty and pInfo["file"] is the path.  If the
+  server answers with an error the file is not touched and pBody has the
+  server's answer; if the transfer fails part way the file is removed.
+- "progress": a message to send as the transfer goes on, with the
+  parameters pId, pBytesReceived, pBytesExpected, pBytesSent and
+  pBytesToSend.  A size that is not known is -1.
+- "sentHeaders": true to be given the headers that were sent, in
+  pInfo["sentHeaders"]
+
+Settings, which otherwise are as set for all requests:
+
+- "timeout", "connectTimeout", "stallTimeout": seconds
+- "followRedirects", "verifyCertificates": true or false
+- "certificateFile"
+- "proxy", "noProxy", "proxyUsername", "proxyPassword"
+- "username", "password": for a server that asks for them
+
+The callback is sent to the object whose script called <hxtNetSend>, with
+the parameters pId, pStatus, pHeaders, pBody, pError and pInfo.
+
+A file to upload is read into memory before it is sent.
+*/
+public handler hxtNetSend(in pRequest as Array) returns Integer
+   variable tRequest as Array
+   put LowerKeys(pRequest) into tRequest
+   variable tBody as optional any
+   variable tMethod as String
+   ResolveRequest(tRequest, tMethod, tBody)
+   return StartRequest(the caller, tMethod, SettingText(tRequest, "url", ""), SettingText(tRequest, "headers", ""), tBody, SettingText(tRequest, "callback", ""), tRequest)
+end handler
+
+-- The method and body of a request given as an array.
+private handler ResolveRequest(in pRequest as Array, out rMethod as String, out rBody as optional any) returns nothing
+   put nothing into rBody
+   if "uploadfile" is among the keys of pRequest then
+      variable tPath as String
+      put SettingText(pRequest, "uploadfile", "") into tPath
+      if not FileExists(tPath) then
+         throw "net: there is no file to upload at " & tPath
+      end if
+      unsafe
+         put FileContents(tPath) into rBody
+      end unsafe
+   else if "body" is among the keys of pRequest then
+      put pRequest["body"] into rBody
+   end if
+   variable tDefault as String
+   put "GET" into tDefault
+   if (rBody is a data and rBody is not the empty data) or (rBody is a string and rBody is not "") then
+      put "POST" into tDefault
+   end if
+   put SettingText(pRequest, "method", tDefault) into rMethod
+end handler
+
+private handler StartRequest(in pCaller as ScriptObject, in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any, in pCallback as String, in pSettings as Array) returns Integer
    variable tId as Integer
    unsafe
-      put MakeTransfer(pMethod, pURL, pHeaders, pBody) into tId
+      put MakeTransfer(pMethod, pURL, pHeaders, pBody, pSettings) into tId
    end unsafe
 
    variable tKey as String
    put TransferKey(tId) into tKey
-   put tCaller into mTransfers[tKey]["caller"]
+   put pCaller into mTransfers[tKey]["caller"]
    put pCallback into mTransfers[tKey]["callback"]
    unsafe
       curl_multi_add_handle(mMulti, mTransfers[tKey]["easy"])
@@ -664,6 +1078,13 @@ public handler hxtNetDelete(in pURL as String, in pHeaders as String, in pCallba
 end handler
 
 /**
+Summary: Starts a HEAD request, which asks for the headers alone. See <hxtNetRequest>.
+*/
+public handler hxtNetHead(in pURL as String, in pHeaders as String, in pCallback as String) returns Integer
+   return hxtNetRequest("HEAD", pURL, pHeaders, nothing, pCallback)
+end handler
+
+/**
 Summary: Makes a request and waits for it to finish.
 
 Returns: An array with the keys "status", "headers", "body" and "error".
@@ -674,18 +1095,91 @@ it in a server script or a command-line tool; in an app with a window use
 <hxtNetRequest>.
 */
 public handler hxtNetRequestSync(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any) returns Array
+   return RunRequest(pMethod, pURL, pHeaders, pBody, the empty array)
+end handler
+
+/**
+Summary: Makes a request described by an array and waits for it to finish.
+
+Parameters:
+pRequest: An array, as for <hxtNetSend>. "callback" and "progress" are not used.
+
+Returns: An array with the keys "status", "headers", "body" and "error", and "file" or "sentHeaders" if the request asked for them.
+*/
+public handler hxtNetSendSync(in pRequest as Array) returns Array
+   variable tRequest as Array
+   put LowerKeys(pRequest) into tRequest
+   variable tBody as optional any
+   variable tMethod as String
+   ResolveRequest(tRequest, tMethod, tBody)
+   return RunRequest(tMethod, SettingText(tRequest, "url", ""), SettingText(tRequest, "headers", ""), tBody, tRequest)
+end handler
+
+private handler RunRequest(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any, in pSettings as Array) returns Array
    variable tStatus as Integer
    variable tHeaders as String
    variable tBody as Data
    variable tError as String
+   variable tTransfer as Array
    unsafe
       variable tKey as String
-      put TransferKey(MakeTransfer(pMethod, pURL, pHeaders, pBody)) into tKey
+      put TransferKey(MakeTransfer(pMethod, pURL, pHeaders, pBody, pSettings)) into tKey
       variable tCode as Integer
-      put curl_easy_perform(mTransfers[tKey]["easy"]) into tCode
-      FinishTransfer(tKey, tCode, tStatus, tHeaders, tBody, tError)
+      if "file" is among the keys of mTransfers[tKey] then
+         put PerformToFile(tKey) into tCode
+      else
+         put curl_easy_perform(mTransfers[tKey]["easy"]) into tCode
+      end if
+      put FinishTransfer(tKey, tCode, false, tStatus, tHeaders, tBody, tError) into tTransfer
    end unsafe
-   return { "status": tStatus, "headers": tHeaders, "body": tBody, "error": tError }
+   variable tResult as Array
+   put tTransfer["info"] into tResult
+   put tStatus into tResult["status"]
+   put tHeaders into tResult["headers"]
+   put tBody into tResult["body"]
+   put tError into tResult["error"]
+   return tResult
+end handler
+
+-- Carries out a blocking request whose response goes to a file, writing the
+-- file as the response arrives.  Returns libcurl's result code.
+private unsafe handler PerformToFile(in pKey as String) returns Integer
+   if mSyncMulti is nothing then
+      put curl_multi_init() into mSyncMulti
+   end if
+   variable tMulti as Pointer
+   put mSyncMulti into tMulti
+   variable tEasy as Pointer
+   put mTransfers[pKey]["easy"] into tEasy
+   curl_multi_add_handle(tMulti, tEasy)
+
+   variable tRunning as CInt
+   repeat forever
+      curl_multi_perform(tMulti, tRunning)
+      FlushToFile(pKey, false)
+      if tRunning is 0 then
+         exit repeat
+      end if
+      curl_multi_poll(tMulti, nothing, 0, 100, nothing)
+   end repeat
+
+   variable tCode as Integer
+   put 0 into tCode
+   repeat forever
+      variable tMessagePointer as optional Pointer
+      variable tLeft as CInt
+      put curl_multi_info_read(tMulti, tLeft) into tMessagePointer
+      if tMessagePointer is nothing then
+         exit repeat
+      end if
+      variable tMessage as Data
+      MCDataCreateWithBytes(tMessagePointer, 24, tMessage)
+      if NumberFromBytes(tMessage, 1, 4) is kMsgDone then
+         put NumberFromBytes(tMessage, 17, 4) into tCode
+      end if
+   end repeat
+   curl_multi_remove_handle(tMulti, tEasy)
+   return tCode
 end handler
 
 /**
@@ -704,8 +1198,11 @@ public handler hxtNetPoll() returns Boolean
    end if
 
    variable tRunning as CInt
+   add 1 to mPolls
    unsafe
       curl_multi_perform(mMulti, tRunning)
+      -- Files are written every time; progress is told ten times a second.
+      ServiceWatched(mPolls mod 10 is 0)
    end unsafe
 
    repeat forever
@@ -742,12 +1239,14 @@ public handler hxtNetPoll() returns Boolean
       variable tBody as Data
       variable tError as String
       unsafe
+         -- The last word on how far it got goes before the callback.
+         ReportProgress(tKey)
          curl_multi_remove_handle(mMulti, mTransfers[tKey]["easy"])
-         put FinishTransfer(tKey, NumberFromBytes(tMessage, 17, 4), tStatus, tHeaders, tBody, tError) into tTransfer
+         put FinishTransfer(tKey, NumberFromBytes(tMessage, 17, 4), false, tStatus, tHeaders, tBody, tError) into tTransfer
       end unsafe
 
       if tTransfer["callback"] is not "" then
-         post tTransfer["callback"] to tTransfer["caller"] with [tTransfer["id"], tStatus, tHeaders, tBody, tError]
+         post tTransfer["callback"] to tTransfer["caller"] with [tTransfer["id"], tStatus, tHeaders, tBody, tError, tTransfer["info"]]
       end if
    end repeat
 
@@ -778,7 +1277,7 @@ public handler hxtNetCancel(in pId as Integer) returns Boolean
    variable tError as String
    unsafe
       curl_multi_remove_handle(mMulti, mTransfers[tKey]["easy"])
-      FinishTransfer(tKey, 0, tStatus, tHeaders, tBody, tError)
+      FinishTransfer(tKey, 0, true, tStatus, tHeaders, tBody, tError)
    end unsafe
    return true
 end handler
@@ -821,6 +1320,23 @@ end handler
 
 --------------------------------------------------------------------------------
 -- Settings, applied to requests started afterwards
+
+/**
+Summary: Sets a proxy for requests to go through, or empty for none.
+
+Parameters:
+pProxy: The proxy, for example "http://proxy.example.com:8080", or empty.
+pNoProxy: Hosts to reach directly, separated by commas, or empty.
+pUsername: The name to give the proxy, or empty.
+pPassword: The password to give the proxy, or empty.
+*/
+public handler hxtNetSetProxy(in pProxy as String, in pNoProxy as String, in pUsername as String, in pPassword as String) returns nothing
+   EnsureInitialised()
+   put pProxy into mProxy
+   put pNoProxy into mNoProxy
+   put pUsername into mProxyUsername
+   put pPassword into mProxyPassword
+end handler
 
 /**
 Summary: Sets the longest a request may take to reach the server, in seconds. The default is 30; 0 is no limit.
