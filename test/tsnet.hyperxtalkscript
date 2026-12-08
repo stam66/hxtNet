@@ -1,0 +1,286 @@
+script "hxtTsNetTest"
+-- Headless check of the tsNet layer (src/tsnet.hyperxtalkscript), written
+-- the way a script written for tsNet is.  Run with test/run.sh tsnet.
+
+local sLog, sFailures, sBase, sDone, sStatus
+
+on startup
+   put $HXTNET_OUT & "/tsnet.log" into sLog
+   put empty into url ("file:" & sLog)
+   put 0 into sFailures
+   put $HXTNET_BASE into sBase
+   try
+      runTest
+   catch tError
+      note "ERROR" && tError
+      add 1 to sFailures
+   end try
+   note "RESULT:" && sFailures && "failed"
+   note "END"
+   if sFailures > 0 then
+      quit 1
+   end if
+   quit
+end startup
+
+command note pText
+   open file sLog for append
+   write pText & return to file sLog
+   close file sLog
+end note
+
+command check pWhat, pPassed, pDetail
+   if pPassed is true then
+      note "ok  " && pWhat & ":" && pDetail
+   else
+      note "FAIL" && pWhat & ":" && pDetail
+      add 1 to sFailures
+   end if
+end check
+
+function codeFolder
+   if the platform is "MacOS" then return the processor & "-mac"
+   if the platform is "Win32" then return the processor & "-win32"
+   return the processor & "-" & toLower(the platform)
+end codeFolder
+
+-- The callback, as tsNet's documentation has it.
+on transferComplete pID, pResult, pBytes, pCurlCode
+   local tError
+   put pResult into sDone[pID]["result"]
+   put pBytes into sDone[pID]["bytes"]
+   put pCurlCode into sDone[pID]["code"]
+   put tsNetRetrError(pID) into sDone[pID]["error"]
+   put tsNetRetrData(pID, tError) into sDone[pID]["data"]
+   put tsNetRetrHeaders(pID, tError) into sDone[pID]["headers"]
+   put tsNetRetrSentHeaders(pID, tError) into sDone[pID]["sent"]
+   put tsNetGetStatus(pID) into sDone[pID]["status"]
+   tsNetCloseConn pID
+   put the result into sDone[pID]["closed"]
+end transferComplete
+
+on transferStatus pID, pStatus, pDlNow, pDlTotal, pUlNow, pUlTotal
+   put pStatus & " " after sStatus[pID]["states"]
+   put pDlNow into sStatus[pID]["dl"]
+   put pUlNow into sStatus[pID]["ul"]
+end transferStatus
+
+function waitFor pIds, pLimitMs
+   local tStart, tId, tAll
+   put the milliseconds into tStart
+   repeat
+      put true into tAll
+      repeat for each item tId in pIds
+         if sDone[tId] is not an array then put false into tAll
+      end repeat
+      if tAll then return true
+      if the milliseconds - tStart > pLimitMs then return false
+      wait 5 milliseconds with messages
+   end repeat
+end waitFor
+
+command runTest
+   local tCode, tResult, tHeaders, tOut, tBytes, tData, tSettings, tError, tFile, tFTP, tRoot, i, tIds
+
+   put $HXTNET_PKG & "/code/" & codeFolder() into tCode
+   if there is a folder tCode then
+      set the revLibraryMapping["libcurl"] to tCode & "/libcurl"
+   end if
+   load extension from file ($HXTNET_PKG & "/module.lcm") with resource path ($HXTNET_PKG & "/resources")
+   check "load extension", the result is empty, the result
+   start using stack ($HXTNET_ROOT & "/src/tsnet.hyperxtalkscript")
+   tsNetInit
+   check "tsNetInit", the result is empty, the result
+   note "info" && tsNetVersion()
+
+   -- GET, and what the callback is told
+   put tsNetGet("one", sBase & "/hello", tHeaders, "transferComplete") into tResult
+   check "tsNetGet returns empty", tResult is empty, tResult
+   check "tsNetGet: a second use of the id is refused", tsNetGet("one", sBase & "/hello", tHeaders, "transferComplete") begins with "tsneterr:", empty
+   check "tsNetGet calls back", waitFor("one", 5000), empty
+   check "tsNetGet: status, bytes and code", sDone["one"]["result"] is 200 and sDone["one"]["bytes"] is 5 and sDone["one"]["code"] is 0, sDone["one"]["result"] && sDone["one"]["bytes"] && sDone["one"]["code"]
+   check "tsNetRetrData and tsNetRetrHeaders", sDone["one"]["data"] is "hello" and sDone["one"]["headers"] contains "X-Test: yes", sDone["one"]["data"]
+   check "tsNetGetStatus when done", sDone["one"]["status"] is "downloaded 5 5 0 0", sDone["one"]["status"]
+   check "tsNetCloseConn", sDone["one"]["closed"] is empty and tsNetRetrError("one") begins with "tsneterr:", sDone["one"]["closed"]
+   get tsNetRetrData("one", tError)
+   check "a closed connection is not found", tError begins with "tsneterr:", tError
+   check "the id can be used again", tsNetGet("one", sBase & "/hello", tHeaders, "transferComplete") is empty, empty
+   put empty into sDone["one"]
+   check "used again: calls back", waitFor("one", 5000), empty
+
+   -- a transfer that fails
+   put tsNetGet("refused", "http://127.0.0.1:1/", tHeaders, "transferComplete") into tResult
+   check "refused calls back", waitFor("refused", 8000), empty
+   check "refused: code and tsNetRetrError", sDone["refused"]["code"] is 7 and sDone["refused"]["error"] begins with "tsneterr: (7)", sDone["refused"]["code"] && sDone["refused"]["error"]
+   check "refused: status", word 1 of sDone["refused"]["status"] is "error", sDone["refused"]["status"]
+
+   -- POST, headers, settings and the headers that were sent
+   put "Content-Type: application/json" & return & "X-Custom: abc" into tHeaders
+   put true into tSettings["save_sent_headers"]
+   put "tester/2.0" into tSettings["user_agent"]
+   put "a=1" into tSettings["cookies"]
+   put tsNetPost("post", sBase & "/echo", tHeaders, "{}", "transferComplete", tSettings) into tResult
+   check "tsNetPost calls back", tResult is empty and waitFor("post", 5000), tResult
+   put sDone["post"]["data"] into tData
+   check "tsNetPost: method, body and headers", tData contains quote & "POST" & quote and tData contains quote & "7b7d" & quote and tData contains quote & "abc" & quote and tData contains "application/json", tData
+   check "tsNetPost: settings", tData contains "tester/2.0" and tData contains "a=1", tData
+   check "tsNetRetrSentHeaders", sDone["post"]["sent"] begins with "POST /echo", line 1 of sDone["post"]["sent"]
+
+   -- the other verbs
+   put empty into tHeaders
+   put tsNetHead("head", sBase & "/hello", tHeaders, "transferComplete") into tResult
+   put tsNetCustom("custom", sBase & "/echo", "DELETE", tHeaders, "transferComplete") into tResult
+   put tsNetUpload("upload", sBase & "/echo", tHeaders, "transferComplete", "abc") into tResult
+   put tsNetCustomUpload("patch", sBase & "/echo", "PATCH", tHeaders, "transferComplete", "x=1") into tResult
+   check "head, custom, upload, custom upload call back", waitFor("head,custom,upload,patch", 5000), empty
+   check "tsNetHead", sDone["head"]["result"] is 200 and sDone["head"]["data"] is empty and sDone["head"]["headers"] contains "X-Test: yes", sDone["head"]["result"]
+   check "tsNetCustom", sDone["custom"]["data"] contains quote & "DELETE" & quote, sDone["custom"]["data"]
+   check "tsNetUpload is a PUT", sDone["upload"]["data"] contains quote & "PUT" & quote and sDone["upload"]["data"] contains quote & "616263" & quote and sDone["upload"]["bytes"] is 3, sDone["upload"]["data"] && sDone["upload"]["bytes"]
+   check "tsNetUpload: status", sDone["upload"]["status"] is "uploaded 0 0 3 3" or word 1 of sDone["upload"]["status"] is "uploaded", sDone["upload"]["status"]
+   check "tsNetCustomUpload", sDone["patch"]["data"] contains quote & "PATCH" & quote and sDone["patch"]["data"] contains quote & "783d31" & quote, sDone["patch"]["data"]
+
+   -- files, and the status callback
+   tsNetSetStatusCallback "transferStatus"
+   put $HXTNET_OUT & "/tsnet-download.bin" into tFile
+   delete file tFile
+   put tsNetGetFile("file", tFile, sBase & "/drip", tHeaders, "transferComplete") into tResult
+   check "tsNetGetFile calls back", tResult is empty and waitFor("file", 10000), tResult
+   check "tsNetGetFile: the file, and no data", the number of bytes in url ("binfile:" & tFile) is 100000 and sDone["file"]["data"] is empty and sDone["file"]["bytes"] is 100000, sDone["file"]["bytes"]
+   check "status callback: loading, then downloaded", sStatus["file"]["states"] contains "loading" and word -1 of sStatus["file"]["states"] is "downloaded" and sStatus["file"]["dl"] is 100000, sStatus["file"]["states"]
+   put tsNetUploadFile("upfile", tFile, sBase & "/count", tHeaders, "transferComplete") into tResult
+   check "tsNetUploadFile calls back", tResult is empty and waitFor("upfile", 10000), tResult
+   check "tsNetUploadFile: arrived whole", word 1 of sDone["upfile"]["data"] is 100000 and sDone["upfile"]["bytes"] is 100000, sDone["upfile"]["data"]
+   check "status callback: ends uploaded", word -1 of sStatus["upfile"]["states"] is "uploaded", sStatus["upfile"]["states"]
+   check "tsNetUploadFile: a missing file is refused", tsNetUploadFile("nofile", tFile & ".missing", sBase & "/count", tHeaders, "transferComplete") begins with "tsneterr:", empty
+
+   -- closing a connection that is under way
+   put tsNetGet("slow", sBase & "/slow?ms=1500", tHeaders, "transferComplete") into tResult
+   wait 200 milliseconds with messages
+   tsNetCloseConn "slow"
+   wait 300 milliseconds with messages
+   check "closing a running transfer cancels it", sDone["slow"] is not an array and word -1 of sStatus["slow"]["states"] is "cancelled", sStatus["slow"]["states"]
+   tsNetSetStatusCallback empty
+
+   -- settings for all transfers
+   tsNetRedirEnable false
+   put tsNetGet("redir", sBase & "/redirect", tHeaders, "transferComplete") into tResult
+   check "redirect calls back", waitFor("redir", 5000), empty
+   check "tsNetRedirEnable false", sDone["redir"]["result"] is 302, sDone["redir"]["result"]
+   tsNetRedirEnable true
+   tsNetSetTimeouts 60, 300, 300000, 60000, 30, 1000
+   check "tsNetGetTimeouts", tsNetGetTimeouts() is "60,300,300000,60000,30,1000", tsNetGetTimeouts()
+   put tsNetGet("late", sBase & "/slow?ms=1500", tHeaders, "transferComplete") into tResult
+   check "timeout calls back", waitFor("late", 5000), empty
+   check "tsNetSetTimeouts: the request times out", sDone["late"]["code"] is 28 and word 1 of sDone["late"]["status"] is "timeout", sDone["late"]["code"] && sDone["late"]["status"]
+   tsNetSetTimeouts 60, 0, 300000, 60000, 30, 1000
+
+   -- the handlers that wait
+   put "X-Custom: sync" into tHeaders
+   put tsNetGetSync(sBase & "/hello", tHeaders, tOut, tResult, tBytes) into tData
+   check "tsNetGetSync", tData is "hello" and tResult is 200 and tBytes is 5 and tOut contains "X-Test: yes", tData && tResult && tBytes
+   put tsNetGetSync("http://127.0.0.1:1/", tHeaders, tOut, tResult, tBytes) into tData
+   check "tsNetGetSync: an error", tResult begins with "tsneterr: (7)", tResult
+   put empty into tSettings
+   put true into tSettings["save_sent_headers"]
+   put tsNetPostSync(sBase & "/echo", tHeaders, "a=b", tOut, tResult, tBytes, tSettings) into tData
+   check "tsNetPostSync", tData contains quote & "POST" & quote and tData contains quote & "sync" & quote and tResult is 200, tData
+   check "tsNetPostSync: the headers sent come back", tHeaders begins with "POST /echo", line 1 of tHeaders
+   put empty into tHeaders
+   put tsNetHeadSync(sBase & "/hello", tHeaders, tResult, tBytes) into tData
+   check "tsNetHeadSync", tData contains "X-Test: yes" and tResult is 200, tData
+   put tsNetCustomSync(sBase & "/echo", "DELETE", tHeaders, tOut, tResult, tBytes) into tData
+   check "tsNetCustomSync", tData contains quote & "DELETE" & quote, tData
+   put tsNetUploadSync(sBase & "/echo", tHeaders, "abc", tOut, tResult, tBytes) into tData
+   check "tsNetUploadSync", tData contains quote & "PUT" & quote and tBytes is 3, tData && tBytes
+   put tsNetCustomUploadSync(sBase & "/echo", "PATCH", tHeaders, "abc", tOut, tResult, tBytes) into tData
+   check "tsNetCustomUploadSync", tData contains quote & "PATCH" & quote, tData
+   put tsNetUploadFileSync(tFile, sBase & "/count", tHeaders, tOut, tResult, tBytes) into tData
+   check "tsNetUploadFileSync", word 1 of tData is 100000 and tBytes is 100000, tData && tBytes
+   put tsNetCustomUploadFileSync(tFile, sBase & "/echo", "PATCH", tHeaders, tOut, tResult, tBytes) into tData
+   check "tsNetCustomUploadFileSync", tData contains quote & "PATCH" & quote and tData contains "100000", char 1 to 60 of tData
+   delete file tFile
+   put tsNetGetFileSync(tFile, sBase & "/big", tHeaders, tOut, tBytes) into tResult
+   check "tsNetGetFileSync", tResult is 200 and tBytes is 1048576 and the number of bytes in url ("binfile:" & tFile) is 1048576, tResult && tBytes
+   delete file tFile
+
+   -- FTP
+   put "ftp://tester:secret@" & $HXTNET_FTP into tFTP
+   put $HXTNET_FTPROOT into tRoot
+   put tsNetGetSync(tFTP & "/sub/hello.txt", tHeaders, tOut, tResult, tBytes) into tData
+   check "ftp tsNetGetSync", tData is "ftp file contents" and tResult is 226 and tBytes is 17, tData && tResult && tBytes
+   put tsNetGet("ftpget", tFTP & "/sub/hello.txt", tHeaders, "transferComplete") into tResult
+   check "ftp tsNetGet calls back", waitFor("ftpget", 5000), empty
+   check "ftp tsNetGet", sDone["ftpget"]["data"] is "ftp file contents" and sDone["ftpget"]["code"] is 0, sDone["ftpget"]["data"]
+   put empty into tSettings
+   put "tester" into tSettings["username"]
+   put "secret" into tSettings["password"]
+   tsNetCreateMissingDirs true
+   put tsNetUpload("ftpput", "ftp://" & $HXTNET_FTP & "/ts/made/up.txt", tHeaders, "transferComplete", "uploaded by tsNet", tSettings) into tResult
+   check "ftp tsNetUpload calls back", waitFor("ftpput", 5000), empty
+   check "ftp tsNetUpload, with tsNetCreateMissingDirs", url ("binfile:" & tRoot & "/ts/made/up.txt") is "uploaded by tsNet" and sDone["ftpput"]["bytes"] is 17 and sDone["ftpput"]["code"] is 0, sDone["ftpput"]["error"]
+   tsNetCreateMissingDirs false
+   put "file to send" into url ("binfile:" & tFile)
+   put tsNetUploadFileSync(tFile, tFTP & "/ts/file.txt", tHeaders, tOut, tResult, tBytes) into tData
+   check "ftp tsNetUploadFileSync", url ("binfile:" & tRoot & "/ts/file.txt") is "file to send" and tBytes is 12, tResult && tBytes
+   delete file tFile
+   put tsNetGetFileSync(tFile, tFTP & "/ts/file.txt", tHeaders, tOut, tBytes) into tResult
+   check "ftp tsNetGetFileSync", url ("binfile:" & tFile) is "file to send" and tBytes is 12, tResult && tBytes
+   delete file tFile
+   tsNetSetDirNLST true
+   put tsNetGetSync(tFTP & "/ts/", tHeaders, tOut, tResult, tBytes) into tData
+   replace numToChar(13) with empty in tData
+   check "ftp listing, with tsNetSetDirNLST", tData is "file.txt" & return & "made" & return, tData
+   tsNetSetDirNLST false
+   put tsNetSendCmdSync(tFTP, "CWD /ts" & return & "DELE file.txt", tResult, tBytes) into tData
+   check "ftp tsNetSendCmdSync", there is not a file (tRoot & "/ts/file.txt") and tData contains "250 deleted", tData
+   put tsNetSendCmd("ftpcmd", tFTP, "RNFR /ts/made/up.txt" & return & "RNTO /ts/moved.txt", "transferComplete") into tResult
+   check "ftp tsNetSendCmd calls back", waitFor("ftpcmd", 5000), empty
+   check "ftp tsNetSendCmd", there is a file (tRoot & "/ts/moved.txt") and sDone["ftpcmd"]["data"] contains "250 renamed" and sDone["ftpcmd"]["code"] is 0, sDone["ftpcmd"]["data"]
+   put tsNetGetSync(tFTP & "/ts/none.txt", tHeaders, tOut, tResult, tBytes) into tData
+   check "ftp missing file", tResult begins with "tsneterr: (78)", tResult
+   put empty into tSettings
+   put "DELE /ts/moved.txt" into tSettings["post_commands"]
+   put tsNetGetSync(tFTP & "/sub/hello.txt", tHeaders, tOut, tResult, tBytes, tSettings) into tData
+   check "ftp post_commands", tData is "ftp file contents" and there is not a file (tRoot & "/ts/moved.txt"), tResult
+
+   -- mail
+   local tMessage, tMail
+   put "From: Me <me@example.com>" & return & "Subject: by tsNet" & return & return & "Hello." & return into tMessage
+   put empty into tSettings
+   put "mailer" into tSettings["username"]
+   put "secret" into tSettings["password"]
+   put true into tSettings["replace_lf_crlf"]
+   put tsNetSmtp("mail", "smtp://" & $HXTNET_MAIL, "me@example.com", "you@example.com" & return & "admin@example.com", "transferComplete", tMessage, tSettings) into tResult
+   check "tsNetSmtp calls back", tResult is empty and waitFor("mail", 5000), tResult
+   check "tsNetSmtp: accepted", sDone["mail"]["code"] is 0 and sDone["mail"]["result"] is 250, sDone["mail"]["error"]
+   put tsNetGetSync(sBase & "/mail", tHeaders, tOut, tResult, tBytes) into tMail
+   check "tsNetSmtp: what the server was given", tMail contains "<me@example.com>" and tMail contains "<admin@example.com>" and tMail contains "Subject: by tsNet\r\n\r\nHello." and tMail contains "|mailer|secret", tMail
+   put "wrong" into tSettings["password"]
+   put tsNetSmtpSync("smtp://" & $HXTNET_MAIL, "me@example.com", "you@example.com", tMessage, tOut, tBytes, tSettings) into tResult
+   check "tsNetSmtpSync: wrong password", tResult begins with "tsneterr: (67)", tResult
+   put "secret" into tSettings["password"]
+   put tMessage into url ("binfile:" & tFile)
+   put tsNetSmtpFileSync(tFile, "smtp://" & $HXTNET_MAIL, "file@example.com", "you@example.com", tOut, tBytes, tSettings) into tResult
+   check "tsNetSmtpFileSync", tResult is 250, tResult
+   put tsNetSmtpFile("mailfile", tFile, "smtp://" & $HXTNET_MAIL, "file2@example.com", "you@example.com", "transferComplete", tSettings) into tResult
+   check "tsNetSmtpFile calls back", waitFor("mailfile", 5000), empty
+   put tsNetGetSync(sBase & "/mail", tHeaders, tOut, tResult, tBytes) into tMail
+   check "tsNetSmtpFile", sDone["mailfile"]["code"] is 0 and tMail contains "<file2@example.com>", tMail
+   delete file tFile
+
+   -- several at once
+   repeat with i = 1 to 20
+      put "n" & i into item i of tIds
+      get tsNetPost("n" & i, sBase & "/echo", "X-N:" && i, "n" & i, "transferComplete")
+   end repeat
+   check "20 at once call back", waitFor(tIds, 10000), empty
+   local tGood
+   put 0 into tGood
+   repeat with i = 1 to 20
+      if sDone["n" & i]["data"] contains quote & "x-n" & quote & ": " & quote & i & quote then add 1 to tGood
+   end repeat
+   check "20 at once: each got its own answer", tGood is 20, tGood
+
+   tsNetClose
+   check "tsNetClose: nothing left", hxtNetConnections() is empty, hxtNetConnections()
+end runTest

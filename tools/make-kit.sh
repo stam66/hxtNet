@@ -13,6 +13,7 @@ mkdir -p "$KIT"
 cp demo/hxtNetTest.hyperxtalk "$KIT/"
 cp -R "build/$KIND" "$KIT/"
 cp "build/$KIND.lce" "$KIT/"
+cp src/tsnet.hyperxtalkscript "$KIT/"
 cat > "$KIT/README.txt" <<'TXT'
 hxtNet test kit
 ===============
@@ -33,6 +34,10 @@ libcurl4 on Debian and Ubuntu, curl on Arch).
 
 The .lce is the same library as an installable extension, for the
 Extension Manager.
+
+tsnet.hyperxtalkscript has tsNet's handlers (tsNetGet, tsNetPostSync and
+the rest), carried out by this library.  With the library loaded:
+   start using stack "<this folder>/tsnet.hyperxtalkscript"
 TXT
 (cd build && zip -qr hxtNet-test-kit.zip hxtNet-test-kit)
 ls -la "$KIT.zip"

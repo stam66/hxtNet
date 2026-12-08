@@ -1,8 +1,10 @@
 # hxtNet
 
-Non-blocking HTTP and HTTPS for HyperXTalk, as an alternative to tsNet. A
-prototype: one LCB library, `com.hyperxtalk.library.net`, that binds libcurl
-directly with no C code.
+Non-blocking HTTP and HTTPS for HyperXTalk, with FTP, FTPS, SFTP and SMTP,
+as an alternative to tsNet. A prototype: one LCB library,
+`com.hyperxtalk.library.net`, that binds libcurl directly with no C code,
+and a script library with tsNet's own handlers for scripts written for
+tsNet.
 
 A request returns at once with a connection id. When it finishes, a callback
 message is sent to the object whose script made the request. Any number of
@@ -36,7 +38,24 @@ functions of the engine itself, nothing from a C runtime.
 | Linux (arm64) | the same, with an ARM stub | all checks pass (Ubuntu 26.04 VM, engine built from upstream PR 619) |
 | Windows (x86_64) | a `libcurl.dll` in the extension (curl 8.23.0, the curl project's own build) | all checks pass (Windows 11, Debug engine); HTTPS works from the test stack |
 
-Tested headless only, not yet in a stack in the IDE or in a standalone.
+The protocols depend on the libcurl in use:
+
+| Platform | HTTP, HTTPS | FTP | FTPS | SFTP | SMTP |
+|---|---|---|---|---|---|
+| macOS | yes | yes | see below | no | yes |
+| Linux | yes | yes | yes | yes | yes |
+| Windows | yes | yes | yes | yes | yes |
+
+- **macOS:** the system's libcurl is built without SFTP, and its FTPS
+  downloads from one public test server ended "transfer closed with bytes
+  remaining" (the system's own `curl` command does the same).
+- **Windows:** FTP and SMTP pass the checks; FTPS and SFTP are in the
+  shipped libcurl but have not been tried against a server.
+- **SFTP on Linux** refuses a server it does not know: the server must be
+  in `~/.ssh/known_hosts`, or the request must give `hostKeyMD5`.
+
+Tested headless, and from the test stack in the IDE; not yet in a
+standalone.
 
 ## Handlers
 
@@ -89,14 +108,16 @@ HXT=/path/to/HyperXTalk ./build.sh
 ```
 
 `build.sh` compiles `src/net.lcb` with that checkout's `lc-compile` into
-`build/com.hyperxtalk.library.net` and a `.lce`. `test/run.sh` starts a local
-HTTP server (`test/server.py`, needs python3) and runs about 70 checks in a
-headless engine.
+`build/com.hyperxtalk.library.net` and a `.lce`. `test/run.sh` starts local
+HTTP, FTP and mail servers (`test/server.py`, needs python3) and runs about
+135 checks in a headless engine. `./test/run.sh tsnet` runs the 72 checks of
+the tsNet layer.
 
 On Windows, with the built `build` folder copied over and python installed:
 
 ```
 powershell -ExecutionPolicy Bypass -File test\run.ps1 -Engine "C:\path\to\HyperXTalk.exe"
+powershell -ExecutionPolicy Bypass -File test\run.ps1 -Engine "C:\path\to\HyperXTalk.exe" -Script tsnet
 ```
 
 To run the checks on Linux from a Mac (needs Docker and the `hxtweb-engine`
@@ -207,19 +228,110 @@ it alone, write its answer to a file, and report its progress:
 | `proxy`, `noProxy`, `proxyUsername`, `proxyPassword` | a proxy for this request |
 | `username`, `password` | for a server that asks for them |
 
+| `range`, `resumeFrom` | part of a download; `resumeFrom` with `file` adds to the file that is there |
+| `cookies`, `cookieFile`, `cookieJar` | cookies to send, a file to read them from, a file to write them to |
+| `userAgent`, `referer`, `failOnHTTPError` | |
+
 With `file`, the callback's `pBody` is empty. If the server answers with an
 error status the file is not touched and `pBody` has the server's answer; if
 the transfer fails part way, or is cancelled, the part file is removed.
+
+## FTP, FTPS and SFTP
+
+The same handlers take a URL starting `ftp://`, `ftps://` or `sftp://`,
+with the name and password in the URL or as `username` and `password`.
+
+    -- download
+    get hxtNetGet("ftp://user:pass@ftp.example.com/folder/file.dat", empty, "gotFile")
+
+    -- upload, making the folders that are missing
+    put "sftp://sftp.example.com/home/me/new/file.dat" into tRequest["url"]
+    put "me" into tRequest["username"]
+    put "secret" into tRequest["password"]
+    put specialFolderPath("documents") & "/file.dat" into tRequest["uploadFile"]
+    put true into tRequest["createDirs"]
+    put "sent" into tRequest["callback"]
+    get hxtNetSend(tRequest)
+
+A body or `uploadFile` is uploaded to the URL. Otherwise the URL is
+downloaded, and a URL that ends in `/` gives a listing of the folder. The
+callback's `pStatus` is the server's last reply code (226 after an FTP
+transfer) and `pHeaders` its replies. If the transfer fails, `pError` says
+why and `pInfo["curlCode"]` is libcurl's number for it.
+
+| Key | Meaning |
+|---|---|
+| `createDirs` | true to make the folders of an upload that are missing |
+| `listNames` | true for a listing of names alone |
+| `commands`, `commandsAfter` | commands for the server, one per line, before and after the transfer |
+| `noTransfer` | true to carry out the commands and transfer nothing |
+| `useTLS` | `all` to insist on encryption on an `ftp://` URL, or `control`, or `try` |
+| `activePort`, `ascii` | active FTP; transfer as text |
+| `privateKeyFile`, `publicKeyFile`, `keyPassphrase` | a key for SFTP |
+| `hostKeyMD5`, `knownHostsFile` | which SFTP servers to trust |
+
+A connection to an FTP server is kept and used again, and the server
+remembers the folder it was left in, so give full paths in `commands`.
+
+## Mail
+
+    put "smtp://smtp.example.com:587" into tRequest["url"]
+    put "all" into tRequest["useTLS"]
+    put "me@example.com" into tRequest["username"]
+    put "secret" into tRequest["password"]
+    put "me@example.com" into tRequest["mailFrom"]
+    put "you@example.com" & return & "other@example.com" into tRequest["mailTo"]
+    put tMessage into tRequest["body"]
+    put "mailSent" into tRequest["callback"]
+    get hxtNetSend(tRequest)
+
+The body is the whole message, headers and all, with lines ending CRLF.
+`smtps://` is encrypted from the start; `useTLS` on `smtp://` is STARTTLS.
+
+## Scripts written for tsNet
+
+`src/tsnet.hyperxtalkscript` is a script library with tsNet's handlers,
+carried out by this library. With the Net library loaded:
+
+    start using stack "/path/to/tsnet.hyperxtalkscript"
+
+and a script written for tsNet runs as it is:
+
+    put tsNetGet("1", "https://example.com/", tHeaders, "transferComplete") into tResult
+
+    on transferComplete pID, pResult, pBytes, pCurlCode
+       put tsNetRetrData(pID, tError) into tData
+       tsNetCloseConn pID
+    end transferComplete
+
+- **Covered:** all the transfer handlers, calling back and waiting
+  (`tsNetGet`, `tsNetGetFile`, `tsNetHead`, `tsNetPost`, `tsNetUpload`,
+  `tsNetUploadFile`, `tsNetCustom`, `tsNetCustomUpload`,
+  `tsNetCustomUploadFile`, `tsNetSendCmd`, `tsNetSmtp`, `tsNetSmtpFile` and
+  their `Sync` forms); `tsNetRetrData`, `tsNetRetrHeaders`,
+  `tsNetRetrSentHeaders`, `tsNetRetrError`, `tsNetGetStatus`,
+  `tsNetCloseConn`; `tsNetSetStatusCallback`; the settings array; and
+  `tsNetSetTimeouts`, `tsNetSetProxy`, `tsNetCABundle`,
+  `tsNetVerifySSLPeer`, `tsNetRedirEnable`, `tsNetCreateMissingDirs`,
+  `tsNetSetFTPPort`, `tsNetSetDirNLST`.
+- **Accepted, but do nothing:** `tsNetSetDebugCallback`,
+  `tsNetGenerateKey`, `tsNetSSLNoRevoke`, `tsNetLibUrlReuseConnection`, and
+  the settings `max_recv_speed`, `max_send_speed`, `proxy_http_10` and
+  `trace`.
+- **Different:** the `Sync` handlers block, and no messages are handled
+  while they wait. `tsNetVersion()` names hxtNet and its libcurl. Error
+  texts start `tsneterr: (N)` with libcurl's number, but the words after it
+  are libcurl's own.
 
 ## What is left
 
 - **Windows:** a standalone, to confirm the certificate list goes with it; a
   network with its own root certificate in the Windows store.
-- **Windows:** the file, progress, proxy and array handlers of 0.2.3 are
-  tested on macOS and Linux only; the test stack's Quick check covers the
-  two file downloads.
-- Uploading a file without reading it into memory first; resuming a
-  download; cookies.
-- FTP, SFTP and SMTP, which libcurl can do where it was built with them.
-- Trying it in the IDE and in a standalone, on each platform.
-- ARM builds of Linux and Windows would each need their own `code` folder.
+- FTPS and SFTP have not been tried on Windows.
+- SFTP has been tried on Linux only, against one public test server, with
+  a password; key files are untested. macOS has no SFTP unless a libcurl
+  built with it is shipped in the extension.
+- Uploading a file without reading it into memory first.
+- Limits on transfer speed, and the debug callback of tsNet.
+- Trying it in a standalone, on each platform.
+- An ARM build of Windows would need its own `code` folder.

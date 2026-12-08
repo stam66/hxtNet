@@ -368,6 +368,146 @@ command runTest
    end try
    delete file tFile
 
+   -- resuming a download, and cookies
+   put $HXTNET_OUT & "/resume.bin" into tFile
+   local tWhole
+   repeat with i = 0 to 999
+      put numToByte(i mod 251) after tWhole
+   end repeat
+   put byte 1 to 400 of tWhole into url ("binfile:" & tFile)
+   put empty into tRequest
+   put sBase & "/range" into tRequest["url"]
+   put tFile into tRequest["file"]
+   put 400 into tRequest["resumeFrom"]
+   put "netDone" into tRequest["callback"]
+   put hxtNetSend(tRequest) into tId
+   check "resume calls back", waitFor(tId, 5000), empty
+   check "resume: the rest is added to the file", sDone[tId]["status"] is 206 and url ("binfile:" & tFile) is tWhole, sDone[tId]["status"] && the number of bytes in url ("binfile:" & tFile)
+   put byte 1 to 400 of tWhole into url ("binfile:" & tFile)
+   put sBase & "/range?ignore=1" into tRequest["url"]
+   put hxtNetSend(tRequest) into tId
+   check "resume refused calls back", waitFor(tId, 5000), empty
+   check "resume refused: an error, and the part file is kept", sDone[tId]["info"]["curlCode"] is 33 and url ("binfile:" & tFile) is byte 1 to 400 of tWhole, sDone[tId]["error"] && the number of bytes in url ("binfile:" & tFile)
+   delete file tFile
+
+   local tJar
+   put $HXTNET_OUT & "/cookies.txt" into tJar
+   delete file tJar
+   put empty into tRequest
+   put sBase & "/setcookie" into tRequest["url"]
+   put tJar into tRequest["cookieJar"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "cookies are written to the jar", url ("file:" & tJar) contains "abc123", tResult["error"]
+   put empty into tRequest
+   put sBase & "/echo" into tRequest["url"]
+   put tJar into tRequest["cookieFile"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "cookies are sent from the file", tResult["body"] contains "session=abc123", tResult["body"]
+   put empty into tRequest
+   put sBase & "/echo" into tRequest["url"]
+   put "a=1; b=2" into tRequest["cookies"]
+   put "tester/1.0" into tRequest["userAgent"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "cookies and user agent given for a request", tResult["body"] contains "a=1; b=2" and tResult["body"] contains "tester/1.0", tResult["body"]
+   put empty into tRequest
+   put sBase & "/status?code=404" into tRequest["url"]
+   put true into tRequest["failOnHTTPError"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "an HTTP error can be made a failure", tResult["error"] is not empty and tResult["curlCode"] is 22, tResult["error"] && tResult["curlCode"]
+   delete file tJar
+
+   -- FTP
+   local tFTP, tRoot
+   put "ftp://tester:secret@" & $HXTNET_FTP into tFTP
+   put $HXTNET_FTPROOT into tRoot
+   put hxtNetGet(tFTP & "/sub/hello.txt", empty, "netDone") into tId
+   check "ftp download calls back", waitFor(tId, 5000), empty
+   check "ftp download: body", sDone[tId]["body"] is "ftp file contents" and sDone[tId]["error"] is empty, sDone[tId]["body"] && sDone[tId]["error"]
+   check "ftp download: the server's replies are the headers", sDone[tId]["headers"] contains "230 logged in" and sDone[tId]["status"] is 226, sDone[tId]["status"]
+
+   put hxtNetGet(tFTP & "/sub/missing.txt", empty, "netDone") into tId
+   check "ftp missing file calls back", waitFor(tId, 5000), empty
+   check "ftp missing file is an error", sDone[tId]["error"] is not empty and sDone[tId]["info"]["curlCode"] is 78, sDone[tId]["error"] && sDone[tId]["info"]["curlCode"]
+
+   put hxtNetGet("ftp://tester:wrong@" & $HXTNET_FTP & "/sub/hello.txt", empty, "netDone") into tId
+   check "ftp wrong password calls back", waitFor(tId, 5000), empty
+   check "ftp wrong password is an error", sDone[tId]["info"]["curlCode"] is 67, sDone[tId]["error"]
+
+   put empty into tRequest
+   put "ftp://" & $HXTNET_FTP & "/sub/hello.txt" into tRequest["url"]
+   put "tester" into tRequest["username"]
+   put "secret" into tRequest["password"]
+   put $HXTNET_OUT & "/ftp-download.txt" into tRequest["file"]
+   put "netDone" into tRequest["callback"]
+   put hxtNetSend(tRequest) into tId
+   check "ftp download to a file calls back", waitFor(tId, 5000), empty
+   check "ftp download to a file", url ("binfile:" & tRequest["file"]) is "ftp file contents" and sDone[tId]["info"]["file"] is tRequest["file"], sDone[tId]["error"]
+   delete file tRequest["file"]
+
+   -- upload, into folders that do not exist yet
+   put empty into tRequest
+   put tFTP & "/new/deeper/up.bin" into tRequest["url"]
+   put tBinary & tWhole into tRequest["body"]
+   put true into tRequest["createDirs"]
+   put "netDone" into tRequest["callback"]
+   put "netProgress" into tRequest["progress"]
+   put hxtNetSend(tRequest) into tId
+   check "ftp upload calls back", waitFor(tId, 5000), empty
+   check "ftp upload: arrived whole", url ("binfile:" & tRoot & "/new/deeper/up.bin") is tBinary & tWhole and sDone[tId]["error"] is empty, sDone[tId]["error"]
+   check "ftp upload: progress counts what was sent", sProgress[tId]["sent"] is 1005, sProgress[tId]["sent"]
+
+   put tBig into url ("binfile:" & $HXTNET_OUT & "/ftp-up.bin")
+   put empty into tRequest
+   put tFTP & "/big.bin" into tRequest["url"]
+   put $HXTNET_OUT & "/ftp-up.bin" into tRequest["uploadFile"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "ftp blocking upload of a file", tResult["error"] is empty and url ("binfile:" & tRoot & "/big.bin") is tBig, tResult["error"]
+   delete file ($HXTNET_OUT & "/ftp-up.bin")
+
+   -- listings and commands
+   put hxtNetRequestSync("GET", tFTP & "/", empty, empty) into tResult
+   check "ftp listing", tResult["body"] contains "big.bin" and tResult["body"] contains "drw-r--r--", tResult["body"] && tResult["error"]
+   put empty into tRequest
+   put tFTP & "/" into tRequest["url"]
+   put true into tRequest["listNames"]
+   put hxtNetSendSync(tRequest) into tResult
+   replace numToChar(13) with empty in tResult["body"]
+   check "ftp listing of names alone", tResult["body"] is "big.bin" & return & "new" & return & "sub" & return, tResult["body"]
+   put empty into tRequest
+   put tFTP & "/" into tRequest["url"]
+   put "RNFR big.bin" & return & "RNTO renamed.bin" & return & "DELE new/deeper/up.bin" into tRequest["commands"]
+   put true into tRequest["noTransfer"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "ftp commands", tResult["error"] is empty and there is a file (tRoot & "/renamed.bin") and there is not a file (tRoot & "/big.bin") and there is not a file (tRoot & "/new/deeper/up.bin"), tResult["error"]
+   check "ftp commands: replies are the headers", tResult["headers"] contains "250 renamed" and tResult["headers"] contains "250 deleted", tResult["headers"]
+   put "DELE nothing-there" into tRequest["commands"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "ftp command that fails is an error", tResult["curlCode"] is 21, tResult["error"] && tResult["curlCode"]
+
+   -- mail
+   local tMessage, tMail
+   put "From: Me <me@example.com>" & return & "To: You <you@example.com>" & return & "Subject: test" & return & return & "Hello." & return into tMessage
+   replace return with numToChar(13) & numToChar(10) in tMessage
+   put empty into tRequest
+   put "smtp://" & $HXTNET_MAIL into tRequest["url"]
+   put "me@example.com" into tRequest["mailFrom"]
+   put "you@example.com" & return & "other@example.com" into tRequest["mailTo"]
+   put tMessage into tRequest["body"]
+   put "mailer" into tRequest["username"]
+   put "secret" into tRequest["password"]
+   put "netDone" into tRequest["callback"]
+   put hxtNetSend(tRequest) into tId
+   check "mail calls back", waitFor(tId, 5000), empty
+   check "mail: accepted", sDone[tId]["error"] is empty and sDone[tId]["status"] is 250, sDone[tId]["status"] && sDone[tId]["error"]
+   put hxtNetRequestSync("GET", sBase & "/mail", empty, empty) into tResult
+   put tResult["body"] into tMail
+   check "mail: sender and recipients", tMail contains "<me@example.com>" and tMail contains "<you@example.com>" and tMail contains "<other@example.com>", tMail
+   check "mail: message and login", tMail contains "Subject: test" and tMail contains "Hello." and tMail contains "|mailer|secret", tMail
+   put "wrong" into tRequest["password"]
+   put empty into tRequest["callback"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "mail: wrong password is an error", tResult["curlCode"] is 67, tResult["error"] && tResult["curlCode"]
+
    -- many small requests: nothing leaks into each other
    put empty into tIds
    put the milliseconds into tStart

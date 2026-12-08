@@ -2,6 +2,7 @@
 # Runs the headless checks against a local test server (test/server.py).
 # Exits non-zero if a check fails.  Needs python3.
 #   ./build.sh && ./test/run.sh
+#   ./test/run.sh tsnet        the checks of the tsNet layer (src/tsnet.hyperxtalkscript)
 #   ./test/run.sh build_demo   rebuild demo/hxtNetTest.hyperxtalk from its script file
 #   ./test/run.sh demo         open that stack off screen, press its buttons, snapshot it
 #                              (build/test/demo.log, demo.png; needs the internet)
@@ -16,14 +17,21 @@ SCRIPT=headless
 LOG=headless
 if [ "$1" = build_demo ]; then SCRIPT=build_demo; LOG=build_demo; rm -f demo/hxtNetTest.hyperxtalk; fi
 if [ "$1" = demo ]; then SCRIPT=demo_check; LOG=demo; fi
+if [ "$1" = tsnet ]; then SCRIPT=tsnet; LOG=tsnet; fi
 mkdir -p build/test
 rm -f "build/test/$LOG.log" build/test/port
 
+rm -rf build/test/ftproot
+mkdir -p build/test/ftproot/sub
+printf 'ftp file contents' > build/test/ftproot/sub/hello.txt
+export HXTNET_FTPROOT="$ROOT/build/test/ftproot"
 ${PYTHON:-python3} test/server.py > build/test/port &
 server=$!
 trap 'kill $server 2> /dev/null' EXIT
-for i in $(seq 50); do [ -s build/test/port ] && break; sleep 0.1; done
+for i in $(seq 50); do [ "$(wc -l < build/test/port)" -ge 3 ] && break; sleep 0.1; done
 export HXTNET_BASE="http://127.0.0.1:$(head -1 build/test/port)"
+export HXTNET_FTP="127.0.0.1:$(sed -n 2p build/test/port)"
+export HXTNET_MAIL="127.0.0.1:$(sed -n 3p build/test/port)"
 export HXTNET_PKG="$ROOT/build/com.hyperxtalk.library.net"
 export HXTNET_OUT="$ROOT/build/test"
 export HXTNET_ROOT="$ROOT"

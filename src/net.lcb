@@ -1,5 +1,6 @@
 /**
-Non-blocking HTTP and HTTPS requests, using libcurl
+Non-blocking requests over HTTP and HTTPS, and also FTP, FTPS, SFTP and
+SMTP where the libcurl in use has them, using libcurl
 (https://curl.se/libcurl/) through LCB's foreign function interface.  There
 is no C glue: every libcurl call is bound directly, and the same compiled
 module runs on macOS, Windows and Linux.
@@ -39,7 +40,7 @@ use com.livecode.math
 
 metadata title is "Net"
 metadata author is "Stam Kapetanakis"
-metadata version is "0.2.3"
+metadata version is "0.3.0"
 
 --------------------------------------------------------------------------------
 -- libcurl.  The engine loads "libcurl" from the extension's code folder
@@ -118,6 +119,24 @@ constant kOptProxyUsername is 10175
 constant kOptProxyPassword is 10176
 constant kOptNoProxy is 10177
 constant kOptHeaderFunction is 20079
+constant kOptUpload is 46
+constant kOptInFileSize is 14
+constant kOptReadFunction is 20012
+constant kOptReadData is 10009
+constant kOptUseSsl is 119
+constant kOptFtpFileMethod is 138
+constant kOptFtpSslCcc is 154
+constant kOptHttpAuth is 107
+constant kOptProxyAuth is 111
+constant kOptHeaderOpt is 229
+constant kOptTimeCondition is 33
+constant kOptTimeValue is 34
+
+-- Settings of a request that are handed to libcurl as they are:
+-- "name:option:kind", where the kind is s for text, l for a number, b for
+-- true (given as 1), z for true (given as 0) and L for a list, one entry
+-- per line.
+constant kPlainSettings is "useragent:10018:s,referer:10016:s,cookies:10022:s,cookiefile:10031:s,cookiejar:10082:s,cookielist:10135:s,failonhttperror:45:b,range:10007:s,resumefrom:21:l,listnames:48:b,createdirs:110:b,activeport:10017:s,ascii:53:b,commands:10028:L,commandsafter:10039:L,mailfrom:10186:s,mailto:10187:L,privatekeyfile:10153:s,publickeyfile:10152:s,keypassphrase:10026:s,knownhostsfile:10183:s,hostkeymd5:10162:s,noreuse:75:b,interface:10062:s,resolve:10203:L,ignorecontentlength:136:b,tcpkeepalive:213:b,tcpkeepidle:214:l,tcpkeepinterval:215:l,maxfilesize:114:l,disableepsv:85:z,disableeprt:106:z,skippasvip:137:b,usepret:188:b,ftpalternativeuser:10147:s,sslciphers:10083:s,unrestrictedauth:105:b,proxyheaders:10228:L,proxytunnel:61:b,pathasis:234:b,transferencoding:207:b,expect100timeout:227:l,localport:139:l,localportrange:140:l,postredirect:161:l,sessioncookies:96:b,notransfer:44:b,lowspeedlimit:19:l,dnscachetimeout:92:l,accepttimeout:212:l,suppressconnectheaders:265:b"
 
 constant kInfoResponseCode is 2097154
 -- These give a curl_off_t, which is 8 bytes everywhere.
@@ -163,6 +182,17 @@ private foreign handler MCDataGetBytePtr(in pData as Data) returns Pointer \
 private foreign handler MCDataGetLength(in pData as Data) returns LCUIndex \
    binds to "MCDataGetLength"
 
+-- A stream over a block of memory, which is how the bytes of an upload are
+-- copied into the buffer libcurl gives: the engine does the copying.
+private foreign handler MCMemoryInputStreamCreate(in pBlock as Pointer, in pSize as UIntSize, out rStream as Pointer) returns CBool \
+   binds to "MCMemoryInputStreamCreate"
+private foreign handler MCStreamGetAvailableForRead(in pStream as Pointer, out rAvailable as UIntSize) returns CBool \
+   binds to "MCStreamGetAvailableForRead"
+private foreign handler MCStreamRead(in pStream as Pointer, in pBuffer as Pointer, in pAmount as UIntSize) returns CBool \
+   binds to "MCStreamRead"
+private foreign handler MCValueRelease(in pValue as Pointer) returns nothing \
+   binds to "MCValueRelease"
+
 -- MCDataCreateWithBytes given the address of a pointer variable: the bytes
 -- of the pointer itself, used to tell one libcurl handle from another.
 private foreign handler BytesOfPointer(inout xPointer as Pointer, in pCount as LCUIndex, out rData as Data) returns CBool \
@@ -195,6 +225,8 @@ private variable mScratch as Pointer
 private variable mBodyFunction as Pointer
 private variable mHeadFunction as Pointer
 private variable mDebugFunction as Pointer
+private variable mReadFunction as Pointer
+private variable mPlainSettings as Array
 private variable mSentChunks as Array
 private variable mSyncMulti as optional Pointer
 private variable mWatched as Integer
@@ -269,6 +301,39 @@ private handler OnDebugData(in pEasy as Pointer, in pType as CInt, in pBytes as 
    return 0
 end handler
 
+-- libcurl calls this for the next piece of an upload that is not HTTP.  It
+-- must fill the buffer and return how many bytes it put there; 0 ends the
+-- upload.
+private handler OnReadData(in pBuffer as Pointer, in pSize as UIntSize, in pCount as UIntSize, in pUser as UIntPtr) returns UIntSize
+   variable tKey as String
+   put TransferKey(pUser) into tKey
+   if tKey is not among the keys of mTransfers then
+      return 0
+   end if
+   if "uploadStream" is not among the keys of mTransfers[tKey] then
+      return 0
+   end if
+   variable tStream as Pointer
+   put mTransfers[tKey]["uploadStream"] into tStream
+   variable tAvailable as UIntSize
+   variable tWanted as Integer
+   variable tRoom as Integer
+   put pSize * pCount into tRoom
+   unsafe
+      MCStreamGetAvailableForRead(tStream, tAvailable)
+      -- Not "the minimum of": given these C numbers it picked the larger
+      -- one on Linux.
+      put tAvailable into tWanted
+      if tWanted > tRoom then
+         put tRoom into tWanted
+      end if
+      if tWanted > 0 then
+         MCStreamRead(tStream, pBuffer, tWanted)
+      end if
+   end unsafe
+   return tWanted
+end handler
+
 private handler EnsureInitialised() returns nothing
    if mInitialised then
       return
@@ -280,6 +345,7 @@ private handler EnsureInitialised() returns nothing
       MCHandlerGetFunctionPtr(OnBodyData, mBodyFunction)
       MCHandlerGetFunctionPtr(OnHeaderData, mHeadFunction)
       MCHandlerGetFunctionPtr(OnDebugData, mDebugFunction)
+      MCHandlerGetFunctionPtr(OnReadData, mReadFunction)
    end unsafe
    if mMulti is nothing then
       throw "net: could not start libcurl"
@@ -289,6 +355,15 @@ private handler EnsureInitialised() returns nothing
       put kMaxHostConnections into tLimit
       curl_multi_setopt(mMulti, kMultiOptMaxHostConnections, tLimit)
    end unsafe
+   put the empty array into mPlainSettings
+   variable tEntry as String
+   variable tEntries as List
+   split kPlainSettings by "," into tEntries
+   repeat for each element tEntry in tEntries
+      variable tParts as List
+      split tEntry by ":" into tParts
+      put [tParts[2] parsed as number, tParts[3]] into mPlainSettings[tParts[1]]
+   end repeat
    put the empty array into mTransfers
    put the empty array into mBodyChunks
    put the empty array into mHeadChunks
@@ -525,6 +600,123 @@ private handler BundledCertificates() returns String
    return mBundledCertificates
 end handler
 
+-- What kind of server a URL is for: "http", "mail" (SMTP) or "file" (FTP,
+-- FTPS, SFTP and the rest).
+private handler KindOfURL(in pURL as String) returns String
+   variable tURL as String
+   put the lower of pURL into tURL
+   if tURL begins with "smtp://" or tURL begins with "smtps://" then
+      return "mail"
+   end if
+   if tURL begins with "http://" or tURL begins with "https://" or not (tURL contains "://") then
+      return "http"
+   end if
+   return "file"
+end handler
+
+-- A libcurl list made from the lines of pText; nothing if there are none.
+private unsafe handler ListOfLines(in pText as String) returns optional Pointer
+   variable tList as optional Pointer
+   put nothing into tList
+   variable tLines as List
+   split pText by "\n" into tLines
+   variable tLine as String
+   repeat for each element tLine in tLines
+      if tLine is not "" then
+         put curl_slist_append(tList, tLine) into tList
+      end if
+   end repeat
+   return tList
+end handler
+
+-- Hands libcurl the settings of a request that need no working out.  The
+-- lists made for it are added to xLists, to be freed with the transfer.
+private unsafe handler ApplyPlainSettings(in pEasy as Pointer, in pSettings as Array, inout xLists as List) returns nothing
+   variable tName as String
+   repeat for each key tName in pSettings
+      if tName is not among the keys of mPlainSettings then
+         next repeat
+      end if
+      variable tOption as Integer
+      variable tKind as String
+      put mPlainSettings[tName][1] into tOption
+      put mPlainSettings[tName][2] into tKind
+      if tKind is "s" then
+         SetString(pEasy, tOption, SettingText(pSettings, tName, ""))
+      else if tKind is "l" then
+         SetLong(pEasy, tOption, the rounded of SettingNumber(pSettings, tName, 0))
+      else if tKind is "b" then
+         if SettingBoolean(pSettings, tName, false) then
+            SetLong(pEasy, tOption, 1)
+         end if
+      else if tKind is "z" then
+         if SettingBoolean(pSettings, tName, false) then
+            SetLong(pEasy, tOption, 0)
+         end if
+      else if tKind is "L" then
+         variable tText as String
+         put SettingText(pSettings, tName, "") into tText
+         if tName is "mailto" then
+            replace "," with "\n" in tText
+            replace " " with "" in tText
+         end if
+         variable tList as optional Pointer
+         put ListOfLines(tText) into tList
+         if tList is not nothing then
+            variable tListPointer as Pointer
+            put tList into tListPointer
+            SetPointer(pEasy, tOption, tListPointer)
+            push tListPointer onto xLists
+            if tName is "proxyheaders" then
+               SetLong(pEasy, kOptHeaderOpt, 1)
+            end if
+         end if
+      end if
+   end repeat
+
+   -- The few whose value is a word.
+   variable tWord as String
+   put the lower of SettingText(pSettings, "usetls", "") into tWord
+   if tWord is "true" or tWord is "all" then
+      SetLong(pEasy, kOptUseSsl, 3)
+   else if tWord is "control" then
+      SetLong(pEasy, kOptUseSsl, 2)
+   else if tWord is "try" then
+      SetLong(pEasy, kOptUseSsl, 1)
+   end if
+   put the lower of SettingText(pSettings, "ftpfilemethod", "") into tWord
+   if tWord is "nocwd" then
+      SetLong(pEasy, kOptFtpFileMethod, 2)
+   else if tWord is "singlecwd" then
+      SetLong(pEasy, kOptFtpFileMethod, 3)
+   end if
+   put the lower of SettingText(pSettings, "ftpclearcommands", "") into tWord
+   if tWord is "passive" then
+      SetLong(pEasy, kOptFtpSslCcc, 1)
+   else if tWord is "active" then
+      SetLong(pEasy, kOptFtpSslCcc, 2)
+   end if
+   put the lower of SettingText(pSettings, "httpauth", "") into tWord
+   if tWord is "basic" then
+      SetLong(pEasy, kOptHttpAuth, 1)
+   else if tWord is "digest" then
+      SetLong(pEasy, kOptHttpAuth, 2)
+   end if
+   put the lower of SettingText(pSettings, "proxyauth", "") into tWord
+   if tWord is "basic" then
+      SetLong(pEasy, kOptProxyAuth, 1)
+   else if tWord is "digest" then
+      SetLong(pEasy, kOptProxyAuth, 2)
+   end if
+   if "ifmodifiedsince" is among the keys of pSettings then
+      SetLong(pEasy, kOptTimeCondition, 1)
+      SetLong(pEasy, kOptTimeValue, the rounded of SettingNumber(pSettings, "ifmodifiedsince", 0))
+   else if "ifunmodifiedsince" is among the keys of pSettings then
+      SetLong(pEasy, kOptTimeCondition, 2)
+      SetLong(pEasy, kOptTimeValue, the rounded of SettingNumber(pSettings, "ifunmodifiedsince", 0))
+   end if
+end handler
+
 -- Makes a libcurl handle for a request and registers it under a new
 -- connection id, which is returned.
 private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any, in pSettings as Array) returns Integer
@@ -545,6 +737,9 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    put mLastId into tTransfer["id"]
    put 0 into tTransfer["received"]
    put "" into tTransfer["callback"]
+   variable tKind as String
+   put KindOfURL(pURL) into tKind
+   put tKind into tTransfer["kind"]
 
    -- Somewhere for libcurl to say what went wrong, in its own words.
    variable tErrorBuffer as Pointer
@@ -553,7 +748,7 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    SetPointer(tEasy, kOptErrorBuffer, tErrorBuffer)
 
    SetString(tEasy, kOptUrl, pURL)
-   SetString(tEasy, kOptUserAgent, "hxtNet/0.2")
+   SetString(tEasy, kOptUserAgent, "hxtNet/0.3")
    SetString(tEasy, kOptAcceptEncoding, "")
    SetLong(tEasy, kOptNoSignal, 1)
    if SettingBoolean(pSettings, "followredirects", mFollowRedirects) then
@@ -628,6 +823,9 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    if tText is not "" then
       put tText into tTransfer["file"]
       put "new" into tTransfer["fileState"]
+      -- A download that carries on from where an earlier one stopped adds
+      -- to the file that is there.
+      put SettingNumber(pSettings, "resumefrom", 0) > 0 into tTransfer["append"]
    end if
    put SettingText(pSettings, "progress", "") into tTransfer["progress"]
    put "" into tTransfer["progressSeen"]
@@ -652,6 +850,26 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    end if
    variable tHasBody as Boolean
    put tBody is not the empty data into tHasBody
+   if tKind is not "http" then
+      -- FTP and its kin, and mail: something to send is an upload, which
+      -- libcurl asks for piece by piece.  The method means nothing here,
+      -- except that PUT says to upload even when there is nothing to send.
+      if tHasBody or tMethod is "PUT" then
+         variable tStream as Pointer
+         put tBody into tTransfer["uploadData"]
+         MCMemoryInputStreamCreate(MCDataGetBytePtr(tBody), MCDataGetLength(tBody), tStream)
+         put tStream into tTransfer["uploadStream"]
+         SetLong(tEasy, kOptUpload, 1)
+         SetLong(tEasy, kOptInFileSize, MCDataGetLength(tBody))
+         SetPointer(tEasy, kOptReadFunction, mReadFunction)
+         SetNumberAsPointer(tEasy, kOptReadData, mLastId)
+      end if
+      if tMethod is "HEAD" then
+         SetLong(tEasy, kOptNoBody, 1)
+      end if
+      put "" into tMethod
+      put false into tHasBody
+   end if
    if tHasBody then
       SetLong(tEasy, kOptPostFieldSize, MCDataGetLength(tBody))
       if "uploadfile" is among the keys of pSettings then
@@ -691,6 +909,11 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
       SetPointer(tEasy, kOptHttpHeader, tListPointer)
       put tListPointer into tTransfer["headerList"]
    end if
+
+   variable tLists as List
+   put [] into tLists
+   ApplyPlainSettings(tEasy, pSettings, tLists)
+   put tLists into tTransfer["lists"]
 
    -- The response comes back through the two callbacks, which are told the
    -- connection id.
@@ -751,15 +974,23 @@ private unsafe handler FlushToFile(in pKey as String, in pFinal as Boolean) retu
    put mTransfers[pKey]["file"] into tPath
    variable tOutcome as optional any
    if tState is "new" then
-      variable tStatus as Integer
-      put TransferStatus(mTransfers[pKey]["easy"]) into tStatus
-      if tStatus < 200 or tStatus >= 300 then
-         if pFinal or tStatus is not 0 then
-            put "kept" into mTransfers[pKey]["fileState"]
+      -- Only HTTP answers with a status that says whether what follows is
+      -- the thing asked for.
+      if mTransfers[pKey]["kind"] is "http" then
+         variable tStatus as Integer
+         put TransferStatus(mTransfers[pKey]["easy"]) into tStatus
+         if tStatus < 200 or tStatus >= 300 then
+            if pFinal or tStatus is not 0 then
+               put "kept" into mTransfers[pKey]["fileState"]
+            end if
+            return
          end if
-         return
       end if
-      execute script "open file param(1) for binary write; return the result" with [tPath]
+      if mTransfers[pKey]["append"] then
+         execute script "open file param(1) for binary append; return the result" with [tPath]
+      else
+         execute script "open file param(1) for binary write; return the result" with [tPath]
+      end if
       put the result into tOutcome
       if tOutcome is a string and tOutcome is not "" then
          put "failed" into mTransfers[pKey]["fileState"]
@@ -857,6 +1088,9 @@ private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, in
    -- What the callback is told besides the response.
    variable tInfo as Array
    put the empty array into tInfo
+   if pCode is not 0 then
+      put pCode into tInfo["curlCode"]
+   end if
 
    -- A response that went to a file: write the last of it and close the
    -- file.  A file that is not whole is removed.
@@ -870,8 +1104,10 @@ private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, in
       put mTransfers[pKey]["fileState"] into tState
       if tState is "open" then
          execute script "close file param(1)" with [tPath]
-         if pAbandoned or pCode is not 0 then
+         if (pAbandoned or pCode is not 0) and not tTransfer["append"] then
             execute script "delete file param(1)" with [tPath]
+         else if pAbandoned or pCode is not 0 then
+            -- what has arrived of a resumed download is kept, to resume again
          else
             put tPath into tInfo["file"]
          end if
@@ -916,6 +1152,13 @@ private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, in
    MCMemoryDeallocate(tTransfer["errorBuffer"])
    if "headerList" is among the keys of tTransfer then
       curl_slist_free_all(tTransfer["headerList"])
+   end if
+   variable tListPointer as Pointer
+   repeat for each element tListPointer in tTransfer["lists"]
+      curl_slist_free_all(tListPointer)
+   end repeat
+   if "uploadStream" is among the keys of tTransfer then
+      MCValueRelease(tTransfer["uploadStream"])
    end if
    return tTransfer
 end handler
@@ -993,6 +1236,45 @@ Settings, which otherwise are as set for all requests:
 - "certificateFile"
 - "proxy", "noProxy", "proxyUsername", "proxyPassword"
 - "username", "password": for a server that asks for them
+
+More about the request:
+
+- "range": the bytes to ask for, such as "0-99"
+- "resumeFrom": the byte to start from.  With "file", what arrives is added
+  to the file that is there, and the part file is kept if the transfer
+  fails again.
+- "cookies": cookies to send, as "name=value; name=value"
+- "cookieFile", "cookieJar": a file to read cookies from, and one to write
+  those the server sets to
+- "userAgent", "referer"
+- "failOnHTTPError": true to have a status of 400 or more count as a failure
+
+FTP, FTPS and SFTP (a URL starting ftp://, ftps:// or sftp://).  A body or
+"uploadFile" is uploaded to the URL; otherwise the URL is downloaded, and
+one that ends in "/" gives a listing of the folder.  pStatus is the server's
+last reply code and pHeaders its replies.
+
+- "createDirs": true to make the folders of an upload that are missing
+- "listNames": true for a listing of names alone
+- "commands", "commandsAfter": commands for the server, one per line, to
+  carry out before and after the transfer
+- "noTransfer": true to carry out the commands and transfer nothing
+- "useTLS": "all" to insist on an encrypted connection (FTPS on an ftp://
+  URL, STARTTLS on smtp://), "control", or "try"
+- "activePort": for active FTP, the address or "-"
+- "ascii": true to transfer as text
+- "privateKeyFile", "publicKeyFile", "keyPassphrase": a key for SFTP
+- "hostKeyMD5": the MD5 fingerprint of the SFTP server's key, 32
+  hexadecimal digits; any other server is refused
+- "knownHostsFile": a file of SFTP servers to trust
+
+Mail (a URL starting smtp:// or smtps://).  The body or "uploadFile" is the
+message, headers and all, with lines ending CRLF.
+
+- "mailFrom": the sender's address
+- "mailTo": the recipients' addresses, one per line or separated by commas
+
+If a transfer fails, pInfo["curlCode"] is libcurl's number for the failure.
 
 The callback is sent to the object whose script called <hxtNetSend>, with
 the parameters pId, pStatus, pHeaders, pBody, pError and pInfo.
