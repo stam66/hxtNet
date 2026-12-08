@@ -1,0 +1,731 @@
+/**
+Non-blocking HTTP and HTTPS requests, using libcurl
+(https://curl.se/libcurl/) through LCB's foreign function interface.  There
+is no C glue: every libcurl call is bound directly, and the same compiled
+module runs on macOS, Windows and Linux.
+
+A request returns at once with a connection id.  When it finishes, the
+callback message named in the request is sent to the object whose script
+made the request:
+
+    on mouseUp
+       get hxtNetGet("https://example.com/", empty, "pageLoaded")
+    end mouseUp
+
+    on pageLoaded pId, pStatus, pHeaders, pBody, pError
+       if pError is not empty then
+          answer pError
+       else
+          put textDecode(pBody, "utf8") into field "Page"
+       end if
+    end pageLoaded
+
+pStatus is the HTTP status code, pHeaders the response headers as text,
+pBody the response body as binary data, and pError is empty unless the
+transfer itself failed (no connection, timeout and so on).  An HTTP error
+such as 404 is not a transfer failure: check pStatus.
+
+Request headers are given as text, one "Name: value" per line.
+*/
+
+library com.hyperxtalk.library.net
+
+use com.livecode.foreign
+use com.livecode.engine
+use com.livecode.system
+
+metadata title is "Net"
+metadata author is "Stam Kapetanakis"
+metadata version is "0.2.1"
+
+--------------------------------------------------------------------------------
+-- libcurl.  The engine loads "libcurl" from the extension's code folder
+-- where there is one for the platform (Windows: libcurl.dll; Linux: a stub
+-- that pulls in the system's libcurl.so.4) and from the system otherwise
+-- (macOS).
+
+private foreign handler curl_global_init(in pFlags as CLong) returns CInt \
+   binds to "c:libcurl>curl_global_init"
+private foreign handler curl_version() returns Pointer \
+   binds to "c:libcurl>curl_version"
+private foreign handler curl_easy_init() returns optional Pointer \
+   binds to "c:libcurl>curl_easy_init"
+private foreign handler curl_easy_setopt(in pEasy as Pointer, in pOption as CInt, ...) returns CInt \
+   binds to "c:libcurl>curl_easy_setopt"
+private foreign handler curl_easy_getinfo(in pEasy as Pointer, in pInfo as CInt, ...) returns CInt \
+   binds to "c:libcurl>curl_easy_getinfo"
+private foreign handler curl_easy_perform(in pEasy as Pointer) returns CInt \
+   binds to "c:libcurl>curl_easy_perform"
+private foreign handler curl_easy_cleanup(in pEasy as Pointer) returns nothing \
+   binds to "c:libcurl>curl_easy_cleanup"
+private foreign handler curl_easy_strerror(in pCode as CInt) returns Pointer \
+   binds to "c:libcurl>curl_easy_strerror"
+private foreign handler curl_slist_append(in pList as optional Pointer, in pString as ZStringUTF8) returns optional Pointer \
+   binds to "c:libcurl>curl_slist_append"
+private foreign handler curl_slist_free_all(in pList as Pointer) returns nothing \
+   binds to "c:libcurl>curl_slist_free_all"
+private foreign handler curl_multi_init() returns optional Pointer \
+   binds to "c:libcurl>curl_multi_init"
+private foreign handler curl_multi_setopt(in pMulti as Pointer, in pOption as CInt, ...) returns CInt \
+   binds to "c:libcurl>curl_multi_setopt"
+private foreign handler curl_multi_add_handle(in pMulti as Pointer, in pEasy as Pointer) returns CInt \
+   binds to "c:libcurl>curl_multi_add_handle"
+private foreign handler curl_multi_remove_handle(in pMulti as Pointer, in pEasy as Pointer) returns CInt \
+   binds to "c:libcurl>curl_multi_remove_handle"
+private foreign handler curl_multi_perform(in pMulti as Pointer, out rRunning as CInt) returns CInt \
+   binds to "c:libcurl>curl_multi_perform"
+private foreign handler curl_multi_info_read(in pMulti as Pointer, out rLeft as CInt) returns optional Pointer \
+   binds to "c:libcurl>curl_multi_info_read"
+
+-- Options (curl.h).  Long options are below 10000, pointer options from
+-- 10000 and function options from 20000.
+constant kOptWriteData is 10001
+constant kOptUrl is 10002
+constant kOptUserAgent is 10018
+constant kOptHttpHeader is 10023
+constant kOptHeaderData is 10029
+constant kOptCustomRequest is 10036
+constant kOptNoBody is 44
+constant kOptFollowLocation is 52
+constant kOptPostFieldSize is 60
+constant kOptSslVerifyPeer is 64
+constant kOptSslVerifyHost is 81
+constant kOptNoSignal is 99
+constant kOptAcceptEncoding is 10102
+constant kOptTimeoutMs is 155
+constant kOptSslOptions is 216
+constant kOptCopyPostFields is 10165
+constant kOptWriteFunction is 20011
+constant kOptHeaderFunction is 20079
+
+constant kInfoResponseCode is 2097154
+
+-- CURLSSLOPT_NATIVE_CA
+constant kSslOptNativeCA is 16
+
+constant kMsgDone is 1
+
+-- CURLMOPT_MAX_HOST_CONNECTIONS
+constant kMultiOptMaxHostConnections is 7
+
+-- The most connections opened to one host at a time.  Further requests to
+-- that host wait their turn, which keeps a burst of requests from being
+-- refused by the server.
+constant kMaxHostConnections is 8
+
+--------------------------------------------------------------------------------
+-- Engine functions.  A binding with no library name resolves in the engine
+-- itself, on every platform, so nothing here depends on a C runtime.
+
+private foreign handler MCMemoryAllocate(in pSize as UIntSize, out rBlock as Pointer) returns CBool \
+   binds to "MCMemoryAllocate"
+private foreign handler MCMemoryDeallocate(in pBlock as Pointer) returns nothing \
+   binds to "MCMemoryDeallocate"
+private foreign handler MCStringCreateWithCString(in pCString as Pointer, out rString as String) returns CBool \
+   binds to "MCStringCreateWithCString"
+private foreign handler MCStringEncode(in pString as String, in pEncoding as UInt32, in pExternalRep as CBool, out rData as Data) returns CBool \
+   binds to "MCStringEncode"
+private foreign handler MCStringDecode(in pData as Data, in pEncoding as UInt32, in pExternalRep as CBool, out rString as String) returns CBool \
+   binds to "MCStringDecode"
+private foreign handler MCDataCreateWithBytes(in pBytes as Pointer, in pCount as LCUIndex, out rData as Data) returns CBool \
+   binds to "MCDataCreateWithBytes"
+private foreign handler MCDataGetBytePtr(in pData as Data) returns Pointer \
+   binds to "MCDataGetBytePtr"
+private foreign handler MCDataGetLength(in pData as Data) returns LCUIndex \
+   binds to "MCDataGetLength"
+
+-- MCDataCreateWithBytes given the address of a pointer variable: the bytes
+-- of the pointer itself, used to tell one libcurl handle from another.
+private foreign handler BytesOfPointer(inout xPointer as Pointer, in pCount as LCUIndex, out rData as Data) returns CBool \
+   binds to "MCDataCreateWithBytes"
+
+-- MCMemoryAllocateCopy given a string: a C string in memory of our own,
+-- which is what an option that takes text needs.
+private foreign handler CopyCString(in pString as ZStringUTF8, in pSize as UIntSize, out rCopy as Pointer) returns CBool \
+   binds to "MCMemoryAllocateCopy"
+
+-- The C function pointer of an LCB handler.
+private foreign handler MCHandlerGetFunctionPtr(in pHandler as any, out rFunction as Pointer) returns CBool \
+   binds to "<builtin>"
+
+-- The engine reads this as its native single-byte encoding on each platform.
+constant kEncodingNative is 0
+constant kEncodingUTF8 is 4
+
+--------------------------------------------------------------------------------
+
+private variable mInitialised as Boolean
+private variable mMulti as optional Pointer
+private variable mTransfers as Array
+private variable mBodyChunks as Array
+private variable mHeadChunks as Array
+private variable mIdByHandle as Array
+private variable mLastId as Integer
+private variable mTicking as Boolean
+private variable mScratch as Pointer
+private variable mBodyFunction as Pointer
+private variable mHeadFunction as Pointer
+
+private variable mTimeout as Number
+private variable mFollowRedirects as Boolean
+private variable mVerifyPeer as Boolean
+
+-- The script of the stack that keeps the transfers moving.  A library has no
+-- timer of its own, so a script-only stack sends itself a message for as
+-- long as hxtNetPoll says there is work left.
+constant kTickerScript is "on hxtNetTick\n   if hxtNetPoll() then\n      send \qhxtNetTick\q to me in 10 milliseconds\n   end if\nend hxtNetTick\n"
+
+private handler TransferKey(in pId as Integer) returns String
+   return pId formatted as string
+end handler
+
+-- libcurl calls these with each piece of the response as it arrives.  pUser
+-- is the connection id.  They must return the number of bytes taken.
+private handler OnBodyData(in pBytes as Pointer, in pSize as UIntSize, in pCount as UIntSize, in pUser as UIntPtr) returns UIntSize
+   variable tKey as String
+   put TransferKey(pUser) into tKey
+   if tKey is among the keys of mBodyChunks then
+      variable tChunk as Data
+      unsafe
+         MCDataCreateWithBytes(pBytes, pSize * pCount, tChunk)
+      end unsafe
+      push tChunk onto mBodyChunks[tKey]
+      put mTransfers[tKey]["received"] + pSize * pCount into mTransfers[tKey]["received"]
+   end if
+   return pSize * pCount
+end handler
+
+private handler OnHeaderData(in pBytes as Pointer, in pSize as UIntSize, in pCount as UIntSize, in pUser as UIntPtr) returns UIntSize
+   variable tKey as String
+   put TransferKey(pUser) into tKey
+   if tKey is among the keys of mHeadChunks then
+      variable tChunk as Data
+      unsafe
+         MCDataCreateWithBytes(pBytes, pSize * pCount, tChunk)
+      end unsafe
+      push tChunk onto mHeadChunks[tKey]
+   end if
+   return pSize * pCount
+end handler
+
+private handler EnsureInitialised() returns nothing
+   if mInitialised then
+      return
+   end if
+   unsafe
+      curl_global_init(3)
+      put curl_multi_init() into mMulti
+      MCMemoryAllocate(16, mScratch)
+      MCHandlerGetFunctionPtr(OnBodyData, mBodyFunction)
+      MCHandlerGetFunctionPtr(OnHeaderData, mHeadFunction)
+   end unsafe
+   if mMulti is nothing then
+      throw "net: could not start libcurl"
+   end if
+   unsafe
+      variable tLimit as CLong
+      put kMaxHostConnections into tLimit
+      curl_multi_setopt(mMulti, kMultiOptMaxHostConnections, tLimit)
+   end unsafe
+   put the empty array into mTransfers
+   put the empty array into mBodyChunks
+   put the empty array into mHeadChunks
+   put the empty array into mIdByHandle
+   put 0 into mLastId
+   put false into mTicking
+   put 0 into mTimeout
+   put true into mFollowRedirects
+   put true into mVerifyPeer
+   put true into mInitialised
+end handler
+
+-- A number read from pCount bytes of pData starting at byte pFirst, least
+-- significant byte first.
+private handler NumberFromBytes(in pData as Data, in pFirst as Integer, in pCount as Integer) returns Integer
+   variable tValue as Integer
+   variable tIndex as Integer
+   put 0 into tValue
+   repeat with tIndex from pCount down to 1
+      put tValue * 256 + the code of (byte (pFirst + tIndex - 1) of pData) into tValue
+   end repeat
+   return tValue
+end handler
+
+-- A string that is different for every libcurl handle: the bytes of its
+-- address.
+private handler KeyFromBytes(in pData as Data, in pFirst as Integer) returns String
+   variable tKey as String
+   variable tIndex as Integer
+   put "" into tKey
+   repeat with tIndex from pFirst up to pFirst + 7
+      put (the code of (byte tIndex of pData)) formatted as string & "." after tKey
+   end repeat
+   return tKey
+end handler
+
+private unsafe handler HandleKey(in pEasy as Pointer) returns String
+   variable tEasy as Pointer
+   variable tBytes as Data
+   put pEasy into tEasy
+   BytesOfPointer(tEasy, 8, tBytes)
+   return KeyFromBytes(tBytes, 1)
+end handler
+
+private unsafe handler SetLong(in pEasy as Pointer, in pOption as Integer, in pValue as Integer) returns nothing
+   variable tValue as CLong
+   put pValue into tValue
+   curl_easy_setopt(pEasy, pOption, tValue)
+end handler
+
+private unsafe handler SetPointer(in pEasy as Pointer, in pOption as Integer, in pValue as Pointer) returns nothing
+   curl_easy_setopt(pEasy, pOption, pValue)
+end handler
+
+private unsafe handler SetNumberAsPointer(in pEasy as Pointer, in pOption as Integer, in pValue as Integer) returns nothing
+   variable tValue as UIntPtr
+   put pValue into tValue
+   curl_easy_setopt(pEasy, pOption, tValue)
+end handler
+
+-- libcurl copies every string it is given, so the C copy is freed at once.
+private unsafe handler SetString(in pEasy as Pointer, in pOption as Integer, in pValue as String) returns nothing
+   variable tEncoded as Data
+   variable tCString as Pointer
+   MCStringEncode(pValue, kEncodingUTF8, false, tEncoded)
+   CopyCString(pValue, MCDataGetLength(tEncoded) + 1, tCString)
+   curl_easy_setopt(pEasy, pOption, tCString)
+   MCMemoryDeallocate(tCString)
+end handler
+
+-- Makes a libcurl handle for a request and registers it under a new
+-- connection id, which is returned.
+private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any) returns Integer
+   EnsureInitialised()
+
+   variable tEasyOrNothing as optional Pointer
+   put curl_easy_init() into tEasyOrNothing
+   if tEasyOrNothing is nothing then
+      throw "net: could not create a request"
+   end if
+   variable tEasy as Pointer
+   put tEasyOrNothing into tEasy
+
+   add 1 to mLastId
+   variable tTransfer as Array
+   put the empty array into tTransfer
+   put tEasy into tTransfer["easy"]
+   put mLastId into tTransfer["id"]
+   put 0 into tTransfer["received"]
+   put "" into tTransfer["callback"]
+
+   SetString(tEasy, kOptUrl, pURL)
+   SetString(tEasy, kOptUserAgent, "hxtNet/0.2")
+   SetString(tEasy, kOptAcceptEncoding, "")
+   SetLong(tEasy, kOptNoSignal, 1)
+   if mFollowRedirects then
+      SetLong(tEasy, kOptFollowLocation, 1)
+   end if
+   if the operating system is "windows" then
+      -- The libcurl shipped for Windows has no certificate file: have it
+      -- trust what Windows trusts.
+      SetLong(tEasy, kOptSslOptions, kSslOptNativeCA)
+   end if
+   if not mVerifyPeer then
+      SetLong(tEasy, kOptSslVerifyPeer, 0)
+      SetLong(tEasy, kOptSslVerifyHost, 0)
+   end if
+   if mTimeout > 0 then
+      SetLong(tEasy, kOptTimeoutMs, the rounded of (mTimeout * 1000))
+   end if
+
+   -- The body.  Text is sent as UTF-8, binary data as it is.  libcurl takes
+   -- its own copy.
+   variable tMethod as String
+   put the upper of pMethod into tMethod
+   variable tBody as Data
+   put the empty data into tBody
+   if pBody is a string then
+      MCStringEncode(pBody, kEncodingUTF8, false, tBody)
+   else if pBody is a data then
+      put pBody into tBody
+   end if
+   variable tHasBody as Boolean
+   put tBody is not the empty data into tHasBody
+   if tHasBody then
+      SetLong(tEasy, kOptPostFieldSize, MCDataGetLength(tBody))
+      SetPointer(tEasy, kOptCopyPostFields, MCDataGetBytePtr(tBody))
+   end if
+
+   if tMethod is "HEAD" then
+      SetLong(tEasy, kOptNoBody, 1)
+   else if tMethod is "GET" and not tHasBody then
+      -- libcurl's default
+   else if tMethod is "POST" and tHasBody then
+      -- set by the body
+   else if tMethod is not "" then
+      SetString(tEasy, kOptCustomRequest, tMethod)
+   end if
+
+   -- Request headers, one per line.
+   variable tList as optional Pointer
+   put nothing into tList
+   variable tLines as List
+   split pHeaders by "\n" into tLines
+   variable tLine as String
+   repeat for each element tLine in tLines
+      if tLine is not "" then
+         put curl_slist_append(tList, tLine) into tList
+      end if
+   end repeat
+   if tList is not nothing then
+      variable tListPointer as Pointer
+      put tList into tListPointer
+      SetPointer(tEasy, kOptHttpHeader, tListPointer)
+      put tListPointer into tTransfer["headerList"]
+   end if
+
+   -- The response comes back through the two callbacks, which are told the
+   -- connection id.
+   SetPointer(tEasy, kOptWriteFunction, mBodyFunction)
+   SetNumberAsPointer(tEasy, kOptWriteData, mLastId)
+   SetPointer(tEasy, kOptHeaderFunction, mHeadFunction)
+   SetNumberAsPointer(tEasy, kOptHeaderData, mLastId)
+
+   variable tKey as String
+   put TransferKey(mLastId) into tKey
+   put tTransfer into mTransfers[tKey]
+   put [] into mBodyChunks[tKey]
+   put [] into mHeadChunks[tKey]
+   put tKey into mIdByHandle[HandleKey(tEasy)]
+   return mLastId
+end handler
+
+private handler JoinChunks(in pChunks as List) returns Data
+   variable tAll as Data
+   variable tChunk as Data
+   put the empty data into tAll
+   repeat for each element tChunk in pChunks
+      put tChunk after tAll
+   end repeat
+   return tAll
+end handler
+
+-- Reads the outcome of a finished (or abandoned) transfer, forgets it and
+-- releases everything it held.
+private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, out rStatus as Integer, out rHeaders as String, out rBody as Data, out rError as String) returns Array
+   variable tTransfer as Array
+   put mTransfers[pKey] into tTransfer
+   variable tEasy as Pointer
+   put tTransfer["easy"] into tEasy
+
+   -- The status is a C long: 4 bytes on Windows and 8 elsewhere, of which
+   -- the first 4 are enough.
+   variable tStatusBytes as Data
+   curl_easy_getinfo(tEasy, kInfoResponseCode, mScratch)
+   MCDataCreateWithBytes(mScratch, 4, tStatusBytes)
+   put NumberFromBytes(tStatusBytes, 1, 4) into rStatus
+
+   put "" into rError
+   if pCode is not 0 then
+      MCStringCreateWithCString(curl_easy_strerror(pCode), rError)
+   end if
+
+   put JoinChunks(mBodyChunks[pKey]) into rBody
+   put "" into rHeaders
+   variable tHeaderBytes as Data
+   put JoinChunks(mHeadChunks[pKey]) into tHeaderBytes
+   if tHeaderBytes is not the empty data then
+      MCStringDecode(tHeaderBytes, kEncodingNative, false, rHeaders)
+   end if
+
+   delete mIdByHandle[HandleKey(tEasy)]
+   delete mTransfers[pKey]
+   delete mBodyChunks[pKey]
+   delete mHeadChunks[pKey]
+
+   curl_easy_cleanup(tEasy)
+   if "headerList" is among the keys of tTransfer then
+      curl_slist_free_all(tTransfer["headerList"])
+   end if
+   return tTransfer
+end handler
+
+-- Starts the stack that keeps the transfers moving, if it is not running.
+private handler EnsureTicking() returns nothing
+   if mTicking then
+      return
+   end if
+   put true into mTicking
+   execute script "if there is not a stack \qrevHXTNetTicker\q then; lock messages; create script only stack \qrevHXTNetTicker\q; set the script of stack \qrevHXTNetTicker\q to param(1); unlock messages; end if; send \qhxtNetTick\q to stack \qrevHXTNetTicker\q in 1 millisecond" with [kTickerScript]
+end handler
+
+--------------------------------------------------------------------------------
+-- Requests
+
+/**
+Summary: Starts a request and returns at once.
+
+Parameters:
+pMethod: The HTTP method: "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" or any other.
+pURL: The URL, starting with http:// or https://.
+pHeaders: Request headers, one "Name: value" per line, or empty.
+pBody: The request body, or empty. Text is sent as UTF-8 and binary data as it is.
+pCallback: The message to send when the request finishes.
+
+Returns: The connection id, an integer.
+
+Description:
+The callback is sent to the object whose script called <hxtNetRequest>, with
+the parameters pId, pStatus, pHeaders, pBody and pError.  pBody is binary
+data: use textDecode for text.  pError is empty unless the transfer failed.
+
+A body is sent with the Content-Type application/x-www-form-urlencoded unless
+pHeaders gives another.
+*/
+public handler hxtNetRequest(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any, in pCallback as String) returns Integer
+   variable tCaller as ScriptObject
+   put the caller into tCaller
+
+   variable tId as Integer
+   unsafe
+      put MakeTransfer(pMethod, pURL, pHeaders, pBody) into tId
+   end unsafe
+
+   variable tKey as String
+   put TransferKey(tId) into tKey
+   put tCaller into mTransfers[tKey]["caller"]
+   put pCallback into mTransfers[tKey]["callback"]
+   unsafe
+      curl_multi_add_handle(mMulti, mTransfers[tKey]["easy"])
+   end unsafe
+
+   EnsureTicking()
+   return tId
+end handler
+
+/**
+Summary: Starts a GET request. See <hxtNetRequest>.
+*/
+public handler hxtNetGet(in pURL as String, in pHeaders as String, in pCallback as String) returns Integer
+   return hxtNetRequest("GET", pURL, pHeaders, nothing, pCallback)
+end handler
+
+/**
+Summary: Starts a POST request. See <hxtNetRequest>.
+*/
+public handler hxtNetPost(in pURL as String, in pHeaders as String, in pBody as optional any, in pCallback as String) returns Integer
+   return hxtNetRequest("POST", pURL, pHeaders, pBody, pCallback)
+end handler
+
+/**
+Summary: Starts a PUT request. See <hxtNetRequest>.
+*/
+public handler hxtNetPut(in pURL as String, in pHeaders as String, in pBody as optional any, in pCallback as String) returns Integer
+   return hxtNetRequest("PUT", pURL, pHeaders, pBody, pCallback)
+end handler
+
+/**
+Summary: Starts a DELETE request. See <hxtNetRequest>.
+*/
+public handler hxtNetDelete(in pURL as String, in pHeaders as String, in pCallback as String) returns Integer
+   return hxtNetRequest("DELETE", pURL, pHeaders, nothing, pCallback)
+end handler
+
+/**
+Summary: Makes a request and waits for it to finish.
+
+Returns: An array with the keys "status", "headers", "body" and "error".
+
+Description:
+This blocks the calling handler, and no messages are handled meanwhile. Use
+it in a server script or a command-line tool; in an app with a window use
+<hxtNetRequest>.
+*/
+public handler hxtNetRequestSync(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any) returns Array
+   variable tStatus as Integer
+   variable tHeaders as String
+   variable tBody as Data
+   variable tError as String
+   unsafe
+      variable tKey as String
+      put TransferKey(MakeTransfer(pMethod, pURL, pHeaders, pBody)) into tKey
+      variable tCode as Integer
+      put curl_easy_perform(mTransfers[tKey]["easy"]) into tCode
+      FinishTransfer(tKey, tCode, tStatus, tHeaders, tBody, tError)
+   end unsafe
+   return { "status": tStatus, "headers": tHeaders, "body": tBody, "error": tError }
+end handler
+
+/**
+Summary: Moves the active requests along and sends the callbacks of those that have finished.
+
+Returns: True if any request is still active.
+
+Description:
+The library calls this itself, from a timer, while requests are active.
+Call it from script only to drive requests where timers do not run, for
+example in a loop in a command-line script.
+*/
+public handler hxtNetPoll() returns Boolean
+   if not mInitialised then
+      return false
+   end if
+
+   variable tRunning as CInt
+   unsafe
+      curl_multi_perform(mMulti, tRunning)
+   end unsafe
+
+   repeat forever
+      variable tMessagePointer as optional Pointer
+      variable tLeft as CInt
+      unsafe
+         put curl_multi_info_read(mMulti, tLeft) into tMessagePointer
+      end unsafe
+      if tMessagePointer is nothing then
+         exit repeat
+      end if
+
+      -- struct CURLMsg { CURLMSG msg; CURL *easy_handle; union { void *whatever; CURLcode result; } data; }
+      -- which is 24 bytes: the message at 1, the handle at 9, the result at 17.
+      variable tMessage as Data
+      unsafe
+         MCDataCreateWithBytes(tMessagePointer, 24, tMessage)
+      end unsafe
+      if NumberFromBytes(tMessage, 1, 4) is not kMsgDone then
+         next repeat
+      end if
+
+      variable tHandleKey as String
+      put KeyFromBytes(tMessage, 9) into tHandleKey
+      if tHandleKey is not among the keys of mIdByHandle then
+         next repeat
+      end if
+      variable tKey as String
+      put mIdByHandle[tHandleKey] into tKey
+
+      variable tTransfer as Array
+      variable tStatus as Integer
+      variable tHeaders as String
+      variable tBody as Data
+      variable tError as String
+      unsafe
+         curl_multi_remove_handle(mMulti, mTransfers[tKey]["easy"])
+         put FinishTransfer(tKey, NumberFromBytes(tMessage, 17, 4), tStatus, tHeaders, tBody, tError) into tTransfer
+      end unsafe
+
+      if tTransfer["callback"] is not "" then
+         post tTransfer["callback"] to tTransfer["caller"] with [tTransfer["id"], tStatus, tHeaders, tBody, tError]
+      end if
+   end repeat
+
+   if the number of elements in mTransfers is 0 then
+      put false into mTicking
+      return false
+   end if
+   return true
+end handler
+
+/**
+Summary: Abandons a request. Its callback is not sent.
+
+Returns: True if the request was active.
+*/
+public handler hxtNetCancel(in pId as Integer) returns Boolean
+   if not mInitialised then
+      return false
+   end if
+   variable tKey as String
+   put TransferKey(pId) into tKey
+   if tKey is not among the keys of mTransfers then
+      return false
+   end if
+   variable tStatus as Integer
+   variable tHeaders as String
+   variable tBody as Data
+   variable tError as String
+   unsafe
+      curl_multi_remove_handle(mMulti, mTransfers[tKey]["easy"])
+      FinishTransfer(tKey, 0, tStatus, tHeaders, tBody, tError)
+   end unsafe
+   return true
+end handler
+
+/**
+Summary: The number of body bytes a request has received so far.
+
+Returns: The byte count, or -1 if the request is not active.
+*/
+public handler hxtNetProgress(in pId as Integer) returns Integer
+   if not mInitialised then
+      return -1
+   end if
+   variable tKey as String
+   put TransferKey(pId) into tKey
+   if tKey is not among the keys of mTransfers then
+      return -1
+   end if
+   return mTransfers[tKey]["received"]
+end handler
+
+/**
+Summary: The ids of the active requests, one per line.
+*/
+public handler hxtNetConnections() returns String
+   if not mInitialised then
+      return ""
+   end if
+   variable tList as String
+   put "" into tList
+   variable tKey as String
+   repeat for each key tKey in mTransfers
+      if tList is not "" then
+         put "\n" after tList
+      end if
+      put tKey after tList
+   end repeat
+   return tList
+end handler
+
+--------------------------------------------------------------------------------
+-- Settings, applied to requests started afterwards
+
+/**
+Summary: Sets the longest a request may take, in seconds. 0, the default, is no limit.
+*/
+public handler hxtNetSetTimeout(in pSeconds as Number) returns nothing
+   EnsureInitialised()
+   put pSeconds into mTimeout
+end handler
+
+/**
+Summary: Sets whether redirects are followed. The default is true.
+*/
+public handler hxtNetSetFollowRedirects(in pFollow as Boolean) returns nothing
+   EnsureInitialised()
+   put pFollow into mFollowRedirects
+end handler
+
+/**
+Summary: Sets whether the server's certificate is checked on HTTPS. The default is true.
+
+Description:
+Turn this off only to test against a server with a self-signed certificate.
+*/
+public handler hxtNetSetVerifyCertificates(in pVerify as Boolean) returns nothing
+   EnsureInitialised()
+   put pVerify into mVerifyPeer
+end handler
+
+/**
+Summary: The version of libcurl in use, with the features it was built with.
+*/
+public handler hxtNetVersion() returns String
+   variable tVersion as String
+   unsafe
+      MCStringCreateWithCString(curl_version(), tVersion)
+   end unsafe
+   return tVersion
+end handler
+
+end library

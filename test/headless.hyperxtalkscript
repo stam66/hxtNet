@@ -1,0 +1,232 @@
+script "hxtNetHeadlessTest"
+-- Headless check of the Net library.  Run with test/run.sh, which starts
+-- test/server.py and sets:
+--   HXTNET_PKG   the built extension folder
+--   HXTNET_OUT   folder for the log
+--   HXTNET_BASE  the test server, e.g. http://127.0.0.1:54321
+
+local sLog, sFailures, sDone, sBase
+
+on startup
+   put $HXTNET_OUT & "/headless.log" into sLog
+   put empty into url ("file:" & sLog)
+   put 0 into sFailures
+   put $HXTNET_BASE into sBase
+   try
+      runTest
+   catch tError
+      note "ERROR" && tError
+      add 1 to sFailures
+   end try
+   note "RESULT:" && sFailures && "failed"
+   note "END"
+   if sFailures > 0 then
+      quit 1
+   end if
+   quit
+end startup
+
+command note pText
+   open file sLog for append
+   write pText & return to file sLog
+   close file sLog
+end note
+
+command check pWhat, pPassed, pDetail
+   if pPassed is true then
+      note "ok  " && pWhat & ":" && pDetail
+   else
+      note "FAIL" && pWhat & ":" && pDetail
+      add 1 to sFailures
+   end if
+end check
+
+-- The folder of the code library for this machine, as the IDE chooses it.
+function codeFolder
+   if the platform is "MacOS" then return the processor & "-mac"
+   if the platform is "Win32" then return the processor & "-win32"
+   return the processor & "-" & toLower(the platform)
+end codeFolder
+
+-- Every callback stores what it was given under its connection id.
+on netDone pId, pStatus, pHeaders, pBody, pError
+   put pStatus into sDone[pId]["status"]
+   put pHeaders into sDone[pId]["headers"]
+   put pBody into sDone[pId]["body"]
+   put pError into sDone[pId]["error"]
+   put the milliseconds into sDone[pId]["at"]
+end netDone
+
+-- Waits, handling messages, until every id in the list has called back.
+function waitFor pIds, pLimitMs
+   local tStart, tId, tAll
+   put the milliseconds into tStart
+   repeat
+      put true into tAll
+      repeat for each item tId in pIds
+         if sDone[tId] is not an array then put false into tAll
+      end repeat
+      if tAll then return true
+      if the milliseconds - tStart > pLimitMs then return false
+      wait 5 milliseconds with messages
+   end repeat
+end waitFor
+
+command runTest
+   local tId, tIds, tStart, tElapsed, tEcho, tBody, tResult, i, tBinary
+
+   -- The IDE maps the library in the extension's code folder for the
+   -- platform it runs on; here that is done by hand.  macOS has none.
+   local tCode
+   put $HXTNET_PKG & "/code/" & codeFolder() into tCode
+   note "info platform:" && codeFolder() & ", code folder:" && there is a folder tCode
+   if there is a folder tCode then
+      set the revLibraryMapping["libcurl"] to tCode & "/libcurl"
+   end if
+   load extension from file ($HXTNET_PKG & "/module.lcm") with resource path $HXTNET_PKG
+   check "load extension", the result is empty, the result
+   note "info libcurl:" && hxtNetVersion()
+
+   -- GET
+   put the milliseconds into tStart
+   put hxtNetGet(sBase & "/hello", empty, "netDone") into tId
+   put the milliseconds - tStart into tElapsed
+   check "get returns an id", tId is an integer and tId > 0, tId
+   check "get returns at once", tElapsed < 50 and sDone[tId] is not an array, tElapsed && "ms"
+   check "get calls back", waitFor(tId, 5000), empty
+   check "get status", sDone[tId]["status"] is 200, sDone[tId]["status"]
+   check "get body", sDone[tId]["body"] is "hello", sDone[tId]["body"]
+   check "get no error", sDone[tId]["error"] is empty, sDone[tId]["error"]
+   check "get headers", sDone[tId]["headers"] contains "X-Test: yes" and line 1 of sDone[tId]["headers"] begins with "HTTP/1.1 200", line 1 of sDone[tId]["headers"]
+   check "nothing left active", hxtNetConnections() is empty, hxtNetConnections()
+
+   -- request headers and a text body
+   put hxtNetPost(sBase & "/echo", "Content-Type: application/json" & return & "X-Custom: abc", "{" & quote & "a" & quote & ":1}", "netDone") into tId
+   check "post calls back", waitFor(tId, 5000), empty
+   put sDone[tId]["body"] into tEcho
+   check "post method", tEcho contains quote & "method" & quote & ": " & quote & "POST" & quote, empty
+   check "post custom header", tEcho contains quote & "x-custom" & quote & ": " & quote & "abc" & quote, empty
+   check "post content type", tEcho contains quote & "content-type" & quote & ": " & quote & "application/json" & quote, empty
+   check "post body", tEcho contains quote & "body_hex" & quote & ": " & quote & "7b2261223a317d" & quote, tEcho
+
+   -- non-ASCII text goes out as UTF-8
+   put hxtNetPost(sBase & "/echo", empty, "caf" & numToCodepoint(233), "netDone") into tId
+   check "utf8 post calls back", waitFor(tId, 5000), empty
+   check "utf8 post body", sDone[tId]["body"] contains "636166c3a9", sDone[tId]["body"]
+
+   -- binary body, with a zero byte in it
+   put numToByte(0) & numToByte(255) & numToByte(10) & numToByte(0) & numToByte(128) into tBinary
+   put hxtNetPut(sBase & "/echo", "Content-Type: application/octet-stream", tBinary, "netDone") into tId
+   check "put calls back", waitFor(tId, 5000), empty
+   check "put method", sDone[tId]["body"] contains quote & "PUT" & quote, empty
+   check "put binary body", sDone[tId]["body"] contains quote & "00ff0a0080" & quote, sDone[tId]["body"]
+
+   -- DELETE, PATCH and HEAD
+   put hxtNetDelete(sBase & "/echo", empty, "netDone") into tId
+   check "delete calls back", waitFor(tId, 5000), empty
+   check "delete method", sDone[tId]["body"] contains quote & "DELETE" & quote, sDone[tId]["body"]
+   put hxtNetRequest("PATCH", sBase & "/echo", empty, "x=1", "netDone") into tId
+   check "patch calls back", waitFor(tId, 5000), empty
+   check "patch method and body", sDone[tId]["body"] contains quote & "PATCH" & quote and sDone[tId]["body"] contains quote & "783d31" & quote, sDone[tId]["body"]
+   put hxtNetRequest("HEAD", sBase & "/hello", empty, empty, "netDone") into tId
+   check "head calls back", waitFor(tId, 5000), empty
+   check "head has no body", sDone[tId]["status"] is 200 and sDone[tId]["body"] is empty, sDone[tId]["status"]
+
+   -- statuses, redirects, compression, text
+   put hxtNetGet(sBase & "/status?code=404", empty, "netDone") into tId
+   check "404 calls back", waitFor(tId, 5000), empty
+   check "404 is a status, not an error", sDone[tId]["status"] is 404 and sDone[tId]["error"] is empty and sDone[tId]["body"] is "status body", sDone[tId]["status"] && sDone[tId]["error"]
+   put hxtNetGet(sBase & "/redirect", empty, "netDone") into tId
+   check "redirect calls back", waitFor(tId, 5000), empty
+   check "redirect followed", sDone[tId]["status"] is 200 and sDone[tId]["body"] is "hello", sDone[tId]["status"]
+   hxtNetSetFollowRedirects false
+   put hxtNetGet(sBase & "/redirect", empty, "netDone") into tId
+   check "redirect off calls back", waitFor(tId, 5000), empty
+   check "redirect not followed", sDone[tId]["status"] is 302, sDone[tId]["status"]
+   hxtNetSetFollowRedirects true
+   put hxtNetGet(sBase & "/gzip", empty, "netDone") into tId
+   check "gzip calls back", waitFor(tId, 5000), empty
+   check "gzip decoded", the number of bytes of sDone[tId]["body"] is 1600 and sDone[tId]["body"] begins with "compressed text", the number of bytes of sDone[tId]["body"]
+   put hxtNetGet(sBase & "/utf8", empty, "netDone") into tId
+   check "utf8 calls back", waitFor(tId, 5000), empty
+   check "utf8 body decodes", textDecode(sDone[tId]["body"], "utf8") is "caf" & numToCodepoint(233) && numToCodepoint(945) & numToCodepoint(946) & numToCodepoint(947), the number of bytes of sDone[tId]["body"]
+
+   -- a megabyte of every byte value
+   put hxtNetGet(sBase & "/big", empty, "netDone") into tId
+   check "big calls back", waitFor(tId, 10000), empty
+   put sDone[tId]["body"] into tBody
+   check "big size", the number of bytes of tBody is 1048576, the number of bytes of tBody
+   check "big content", byteToNum(byte 1 of tBody) is 0 and byteToNum(byte 256 of tBody) is 255 and byteToNum(byte 1048576 of tBody) is 255 and byteToNum(byte 513 of tBody) is 0, empty
+
+   -- the point of it: several slow requests at once, and script keeps running
+   local tTicks
+   put the milliseconds into tStart
+   put empty into tIds
+   repeat with i = 1 to 5
+      put hxtNetGet(sBase & "/slow?ms=600&tag=" & i, empty, "netDone") into item i of tIds
+   end repeat
+   put the milliseconds - tStart into tElapsed
+   check "five slow requests start at once", tElapsed < 100, tElapsed && "ms"
+   check "five are active", the number of lines of hxtNetConnections() is 5, hxtNetConnections()
+   put 0 into tTicks
+   repeat until waitFor(tIds, 1)
+      add 1 to tTicks
+      if the milliseconds - tStart > 5000 then exit repeat
+   end repeat
+   put the milliseconds - tStart into tElapsed
+   check "five slow requests ran together", tElapsed >= 600 and tElapsed < 1500, tElapsed && "ms for 5 x 600 ms"
+   check "script ran meanwhile", tTicks > 20, tTicks && "loop turns"
+   check "each got its own answer", sDone[item 3 of tIds]["body"] is "slow 3" and sDone[item 5 of tIds]["body"] is "slow 5", sDone[item 3 of tIds]["body"]
+
+   -- progress and cancel
+   put hxtNetGet(sBase & "/slow?ms=800", empty, "netDone") into tId
+   wait 100 milliseconds with messages
+   check "progress of an active request", hxtNetProgress(tId) is 0, hxtNetProgress(tId)
+   check "cancel", hxtNetCancel(tId) is true, empty
+   check "cancel again", hxtNetCancel(tId) is false, empty
+   check "progress after cancel", hxtNetProgress(tId) is -1, hxtNetProgress(tId)
+   wait 1000 milliseconds with messages
+   check "cancelled request does not call back", sDone[tId] is not an array, empty
+
+   -- timeout and a refused connection are errors
+   hxtNetSetTimeout 0.3
+   put the milliseconds into tStart
+   put hxtNetGet(sBase & "/slow?ms=2000", empty, "netDone") into tId
+   check "timeout calls back", waitFor(tId, 5000), empty
+   check "timeout is an error", sDone[tId]["error"] is not empty and sDone[tId]["status"] is 0, sDone[tId]["error"]
+   check "timeout is prompt", sDone[tId]["at"] - tStart < 1000, sDone[tId]["at"] - tStart && "ms"
+   hxtNetSetTimeout 0
+   put hxtNetGet("http://127.0.0.1:9/", empty, "netDone") into tId
+   check "refused calls back", waitFor(tId, 5000), empty
+   check "refused is an error", sDone[tId]["error"] is not empty, sDone[tId]["error"]
+   put hxtNetGet("notaurl://x", empty, "netDone") into tId
+   check "bad scheme calls back", waitFor(tId, 5000), empty
+   check "bad scheme is an error", sDone[tId]["error"] is not empty, sDone[tId]["error"]
+
+   -- blocking form
+   put hxtNetRequestSync("POST", sBase & "/echo", "X-Sync: 1", "sync body") into tResult
+   check "sync status", tResult["status"] is 200, tResult["status"]
+   check "sync body", tResult["body"] contains quote & "x-sync" & quote and tResult["body"] contains "73796e6320626f6479", tResult["body"]
+   check "sync error", tResult["error"] is empty, tResult["error"]
+   put hxtNetRequestSync("GET", "http://127.0.0.1:9/", empty, empty) into tResult
+   check "sync refused", tResult["error"] is not empty and tResult["status"] is 0, tResult["error"]
+
+   -- many small requests: nothing leaks into each other
+   put empty into tIds
+   put the milliseconds into tStart
+   repeat with i = 1 to 100
+      put hxtNetPost(sBase & "/echo", "X-N:" && i, "n" & i, "netDone") into item i of tIds
+   end repeat
+   check "100 requests call back", waitFor(tIds, 15000), the milliseconds - tStart && "ms"
+   local tGood
+   put 0 into tGood
+   repeat with i = 1 to 100
+      if sDone[item i of tIds]["body"] contains quote & "x-n" & quote & ": " & quote & i & quote then
+         add 1 to tGood
+      else
+         note "info miss" && i && "status" && sDone[item i of tIds]["status"] && "error" && sDone[item i of tIds]["error"]
+      end if
+   end repeat
+   check "100 requests each got their own answer", tGood is 100, tGood
+   check "nothing left active at the end", hxtNetConnections() is empty and hxtNetPoll() is false, hxtNetConnections()
+end runTest

@@ -1,0 +1,37 @@
+#!/bin/bash
+# Compiles src/net.lcb into build/com.hyperxtalk.library.net and zips it as
+# a .lce.  The module is bytecode, the same file on every platform.  Native
+# code goes in code/<processor>-<platform>, where the engine looks for the
+# library the bindings name ("libcurl"):
+#   macOS    nothing: the system's libcurl is used
+#   Linux    a stub that pulls in the system's libcurl.so.4
+#            (third_party/linux-x64/libcurl.so, see tools/build-linux-stub.sh)
+#   Windows  a real libcurl (third_party/win-x64/libcurl.dll), if present
+#
+#   HXT=/path/to/HyperXTalk ./build.sh
+set -e
+cd "$(dirname "$0")"
+HXT=${HXT:-$HOME/Developer/HyperXTalk}
+LCC=${HXT_LCC:-$HXT/_build/mac/Release/lc-compile}
+LCI=${HXT_LCI:-$HXT/_build/mac/Release/modules/lci}
+KIND=com.hyperxtalk.library.net
+PKG=build/$KIND
+mkdir -p "$PKG"
+"$LCC" --modulepath build --modulepath "$LCI" \
+  --manifest "$PKG/manifest.xml" --output "$PKG/module.lcm" src/net.lcb
+copy_lib() {
+  if [ -f "third_party/$1" ]; then
+    mkdir -p "$PKG/code/$2"
+    cp -f "third_party/$1" "$PKG/code/$2/$3"
+  else
+    echo "note: third_party/$1 is missing, so the extension has no code for $2"
+  fi
+}
+rm -rf "$PKG/code"
+copy_lib linux-x64/libcurl.so x86_64-linux libcurl.so
+copy_lib win-x64/libcurl.dll x86_64-win32 libcurl.dll
+if command -v zip > /dev/null; then
+  rm -f "build/$KIND.lce"
+  (cd "$PKG" && zip -qr "../$KIND.lce" manifest.xml module.lcm code)
+fi
+echo "built $PKG"

@@ -1,0 +1,7 @@
+# Linux test image: the HyperXTalk Linux engine (from the hxtweb-engine
+# image, at /opt/hxt/engine) plus python3 for the test server and the
+# system libcurl the extension's stub depends on.
+#   docker build --platform linux/amd64 -t hxtnet-test -f test/Dockerfile.linux test
+FROM hxtweb-engine:latest
+USER root
+RUN apt-get update -qq && apt-get install -y -qq python3 libcurl4t64 ca-certificates > /dev/null && rm -rf /var/lib/apt/lists/*
