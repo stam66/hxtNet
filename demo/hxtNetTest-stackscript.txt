@@ -139,11 +139,13 @@ command netTestCancelAll
 end netTestCancelAll
 
 -- The callback of every request this stack makes.
-on netTestDone pId, pStatus, pHeaders, pBody, pError
+on netTestDone pId, pStatus, pHeaders, pBody, pError, pInfo
    local tMs
    put the milliseconds - sStart[pId] into tMs
    if pError is not empty then
       netTestLog "#" & pId && "failed after" && tMs && "ms:" && pError
+   else if pInfo["file"] is not empty and there is a file pInfo["file"] then
+      netTestLog "#" & pId && "finished: status" && pStatus & "," && the number of bytes of url ("binfile:" & pInfo["file"]) && "bytes written to a file in" && tMs && "ms"
    else
       netTestLog "#" & pId && "finished: status" && pStatus & "," && the number of bytes of pBody && "bytes in" && tMs && "ms"
    end if
