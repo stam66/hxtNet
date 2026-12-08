@@ -33,7 +33,7 @@ functions of the engine itself, nothing from a C runtime.
 |---|---|---|
 | macOS (arm64) | the system | all checks pass |
 | Linux (x86_64) | the system's `libcurl.so.4`, through a stub in the extension | all checks pass in a Docker container |
-| Windows (x86_64) | a `libcurl.dll` in the extension (curl 8.23.0, the curl project's own build) | all checks pass (Windows 11, Debug engine); HTTPS not yet tried |
+| Windows (x86_64) | a `libcurl.dll` in the extension (curl 8.23.0, the curl project's own build) | all checks pass (Windows 11, Debug engine); HTTPS works from the test stack |
 
 Tested headless only, not yet in a stack in the IDE or in a standalone.
 
@@ -55,6 +55,8 @@ Every parameter must be given; pass `empty` for the ones you do not need.
 | `hxtNetSetTimeout pSeconds` | longest a request may take; 0 (default) is no limit |
 | `hxtNetSetFollowRedirects pBoolean` | default true |
 | `hxtNetSetVerifyCertificates pBoolean` | default true |
+| `hxtNetSetCertificateFile pPath` | a PEM file of certificate authorities to trust; empty for the default |
+| `hxtNetCertificateFile()` | the file in use, or empty for the system's own list |
 | `hxtNetVersion()` | the libcurl in use |
 
 The starting handlers return the connection id.
@@ -142,8 +144,12 @@ system where there is none, which is the case on macOS.
 - **Windows:** has `curl.exe` but no `libcurl.dll`, so one is shipped:
   `third_party/win-x64/libcurl.dll`, from the curl project's official
   Windows build (see the README beside it for the source and checksum). It
-  needs only Windows' own DLLs, and the library tells it to trust the
-  certificates Windows trusts, so there is no certificate file to ship.
+  needs only Windows' own DLLs. It has no list of certificate authorities,
+  and Windows keeps only the root certificates it has already needed, so the
+  extension carries Mozilla's list (`resources/cacert.pem`, from
+  `third_party/ca`). The library reads it and hands it to libcurl from
+  memory, together with what Windows has. Replace the file with a newer one
+  from time to time.
 
 ## How it works
 
@@ -158,7 +164,8 @@ system where there is none, which is the case on macOS.
 
 ## What is left
 
-- **Windows:** an HTTPS request, to confirm it trusts Windows' certificates.
+- **Windows:** a standalone, to confirm the certificate list goes with it; a
+  network with its own root certificate in the Windows store.
 - Download straight to a file, upload from a file, and upload progress.
 - A message when a request makes progress, instead of asking with
   `hxtNetProgress`.

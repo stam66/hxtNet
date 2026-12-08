@@ -83,7 +83,7 @@ command runTest
    if there is a folder tCode then
       set the revLibraryMapping["libcurl"] to tCode & "/libcurl"
    end if
-   load extension from file ($HXTNET_PKG & "/module.lcm") with resource path $HXTNET_PKG
+   load extension from file ($HXTNET_PKG & "/module.lcm") with resource path ($HXTNET_PKG & "/resources")
    check "load extension", the result is empty, the result
    note "info libcurl:" && hxtNetVersion()
 

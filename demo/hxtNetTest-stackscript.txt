@@ -60,7 +60,7 @@ command netTestLoadLibrary
       if there is a folder (tPkg & "/code/" & tCode) then
          set the revLibraryMapping["libcurl"] to tPkg & "/code/" & tCode & "/libcurl"
       end if
-      load extension from file (tPkg & "/module.lcm") with resource path tPkg
+      load extension from file (tPkg & "/module.lcm") with resource path (tPkg & "/resources")
       if the result is not empty then
          netTestLog "The Net library did not load:" && the result
          exit netTestLoadLibrary
@@ -72,6 +72,9 @@ command netTestLoadLibrary
    try
       put hxtNetVersion() into field "version"
       netTestLog "Platform:" && the platform && the processor
+      if hxtNetCertificateFile() is not empty then
+         netTestLog "Certificates:" && hxtNetCertificateFile()
+      end if
    catch tError
       put "libcurl could not be used" into field "version"
       netTestLog "libcurl could not be used:" && line 1 of tError

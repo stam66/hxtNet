@@ -33,10 +33,12 @@ library com.hyperxtalk.library.net
 use com.livecode.foreign
 use com.livecode.engine
 use com.livecode.system
+use com.livecode.byte
+use com.livecode.math
 
 metadata title is "Net"
 metadata author is "Stam Kapetanakis"
-metadata version is "0.2.1"
+metadata version is "0.2.2"
 
 --------------------------------------------------------------------------------
 -- libcurl.  The engine loads "libcurl" from the extension's code folder
@@ -83,6 +85,9 @@ constant kOptWriteData is 10001
 constant kOptUrl is 10002
 constant kOptUserAgent is 10018
 constant kOptHttpHeader is 10023
+constant kOptCaInfo is 10065
+constant kOptErrorBuffer is 10010
+constant kOptCaInfoBlob is 40309
 constant kOptHeaderData is 10029
 constant kOptCustomRequest is 10036
 constant kOptNoBody is 44
@@ -169,6 +174,10 @@ private variable mHeadFunction as Pointer
 private variable mTimeout as Number
 private variable mFollowRedirects as Boolean
 private variable mVerifyPeer as Boolean
+private variable mCertificateFile as String
+private variable mBundledCertificates as optional String
+private variable mCertificatePath as String
+private variable mCertificateData as Data
 
 -- The script of the stack that keeps the transfers moving.  A library has no
 -- timer of its own, so a script-only stack sends itself a message for as
@@ -236,6 +245,10 @@ private handler EnsureInitialised() returns nothing
    put 0 into mTimeout
    put true into mFollowRedirects
    put true into mVerifyPeer
+   put "" into mCertificateFile
+   put nothing into mBundledCertificates
+   put "" into mCertificatePath
+   put the empty data into mCertificateData
    put true into mInitialised
 end handler
 
@@ -297,6 +310,78 @@ private unsafe handler SetString(in pEasy as Pointer, in pOption as Integer, in 
    MCMemoryDeallocate(tCString)
 end handler
 
+-- pValue as pCount bytes, least significant first.
+private handler BytesOfNumber(in pValue as Integer, in pCount as Integer) returns Data
+   variable tBytes as Data
+   variable tValue as Integer
+   put the empty data into tBytes
+   put pValue into tValue
+   repeat pCount times
+      put the byte with code (tValue mod 256) after tBytes
+      put the floor of (tValue / 256) into tValue
+   end repeat
+   return tBytes
+end handler
+
+-- Gives libcurl a block of bytes for an option that takes one.  It wants a
+-- struct curl_blob { void *data; size_t len; unsigned int flags; }, which is
+-- put together here as 24 bytes; flag 1 has libcurl take its own copy.
+private unsafe handler SetBlob(in pEasy as Pointer, in pOption as Integer, in pData as Data) returns nothing
+   variable tBytes as Pointer
+   put MCDataGetBytePtr(pData) into tBytes
+   variable tBlob as Data
+   BytesOfPointer(tBytes, 8, tBlob)
+   put BytesOfNumber(MCDataGetLength(pData), 8) after tBlob
+   put BytesOfNumber(1, 8) after tBlob
+   variable tBlobBytes as Pointer
+   put MCDataGetBytePtr(tBlob) into tBlobBytes
+   curl_easy_setopt(pEasy, pOption, tBlobBytes)
+end handler
+
+-- The contents of a certificate file, or the empty data if it cannot be
+-- read.  The engine reads it, because the engine can open a file whatever
+-- characters its path has and the libcurl shipped for Windows may not.
+private unsafe handler CertificateData(in pPath as String) returns Data
+   if pPath is not mCertificatePath then
+      put pPath into mCertificatePath
+      put the empty data into mCertificateData
+      variable tContents as optional any
+      execute script "return url (\qbinfile:\q & param(1))" with [pPath]
+      put the result into tContents
+      if tContents is a data then
+         put tContents into mCertificateData
+      else if tContents is a string then
+         variable tString as String
+         put tContents into tString
+         if tString is not "" then
+            MCStringEncode(tString, kEncodingNative, false, mCertificateData)
+         end if
+      end if
+   end if
+   return mCertificateData
+end handler
+
+-- The path of the certificate list in the extension's resources folder, or
+-- empty if there is none.
+private handler BundledCertificates() returns String
+   if mBundledCertificates is nothing then
+      put "" into mBundledCertificates
+      variable tFolder as optional String
+      put my resources folder into tFolder
+      if tFolder is not nothing then
+         variable tPath as String
+         put tFolder & "/cacert.pem" into tPath
+         variable tExists as optional any
+         execute script "return there is a file param(1)" with [tPath]
+         put the result into tExists
+         if tExists is true or tExists is "true" then
+            put tPath into mBundledCertificates
+         end if
+      end if
+   end if
+   return mBundledCertificates
+end handler
+
 -- Makes a libcurl handle for a request and registers it under a new
 -- connection id, which is returned.
 private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in pHeaders as String, in pBody as optional any) returns Integer
@@ -318,6 +403,12 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    put 0 into tTransfer["received"]
    put "" into tTransfer["callback"]
 
+   -- Somewhere for libcurl to say what went wrong, in its own words.
+   variable tErrorBuffer as Pointer
+   MCMemoryAllocate(256, tErrorBuffer)
+   put tErrorBuffer into tTransfer["errorBuffer"]
+   SetPointer(tEasy, kOptErrorBuffer, tErrorBuffer)
+
    SetString(tEasy, kOptUrl, pURL)
    SetString(tEasy, kOptUserAgent, "hxtNet/0.2")
    SetString(tEasy, kOptAcceptEncoding, "")
@@ -325,10 +416,26 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    if mFollowRedirects then
       SetLong(tEasy, kOptFollowLocation, 1)
    end if
-   if the operating system is "windows" then
-      -- The libcurl shipped for Windows has no certificate file: have it
-      -- trust what Windows trusts.
+   -- Which certificate authorities to trust.  macOS and Linux have their
+   -- own list, which libcurl finds by itself.  The libcurl shipped for
+   -- Windows has none, and Windows keeps only the root certificates it has
+   -- already needed, so there it gets the list that comes with this
+   -- extension as well as what Windows has.
+   variable tCertificates as String
+   put mCertificateFile into tCertificates
+   if tCertificates is "" and the operating system is "windows" then
       SetLong(tEasy, kOptSslOptions, kSslOptNativeCA)
+      put BundledCertificates() into tCertificates
+   end if
+   if tCertificates is not "" then
+      variable tCertificateData as Data
+      put CertificateData(tCertificates) into tCertificateData
+      if tCertificateData is not the empty data then
+         SetBlob(tEasy, kOptCaInfoBlob, tCertificateData)
+      else
+         -- Not readable: let libcurl say so.
+         SetString(tEasy, kOptCaInfo, tCertificates)
+      end if
    end if
    if not mVerifyPeer then
       SetLong(tEasy, kOptSslVerifyPeer, 0)
@@ -428,6 +535,14 @@ private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, ou
    put "" into rError
    if pCode is not 0 then
       MCStringCreateWithCString(curl_easy_strerror(pCode), rError)
+      -- libcurl empties the buffer when a transfer starts, so after one
+      -- that failed it holds the detail or nothing.
+      variable tDetail as String
+      put "" into tDetail
+      MCStringCreateWithCString(tTransfer["errorBuffer"], tDetail)
+      if tDetail is not "" and tDetail is not rError then
+         put " (" & tDetail & ")" after rError
+      end if
    end if
 
    put JoinChunks(mBodyChunks[pKey]) into rBody
@@ -444,6 +559,7 @@ private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, ou
    delete mHeadChunks[pKey]
 
    curl_easy_cleanup(tEasy)
+   MCMemoryDeallocate(tTransfer["errorBuffer"])
    if "headerList" is among the keys of tTransfer then
       curl_slist_free_all(tTransfer["headerList"])
    end if
@@ -715,6 +831,35 @@ Turn this off only to test against a server with a self-signed certificate.
 public handler hxtNetSetVerifyCertificates(in pVerify as Boolean) returns nothing
    EnsureInitialised()
    put pVerify into mVerifyPeer
+end handler
+
+/**
+Summary: Sets the file of certificate authorities to trust on HTTPS, or empty for the default.
+
+Description:
+The file is a list of certificates in PEM format. The default is the
+system's own list on macOS and Linux, and on Windows the list that comes
+with the extension together with the certificates Windows has.
+*/
+public handler hxtNetSetCertificateFile(in pPath as String) returns nothing
+   EnsureInitialised()
+   put pPath into mCertificateFile
+   -- Read the file again, in case it has changed.
+   put "" into mCertificatePath
+end handler
+
+/**
+Summary: The file of certificate authorities set with <hxtNetSetCertificateFile>, or the one that comes with the extension where that is in use, or empty.
+*/
+public handler hxtNetCertificateFile() returns String
+   EnsureInitialised()
+   if mCertificateFile is not "" then
+      return mCertificateFile
+   end if
+   if the operating system is "windows" then
+      return BundledCertificates()
+   end if
+   return ""
 end handler
 
 /**

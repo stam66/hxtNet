@@ -27,11 +27,14 @@ copy_lib() {
     echo "note: third_party/$1 is missing, so the extension has no code for $2"
   fi
 }
-rm -rf "$PKG/code"
+rm -rf "$PKG/code" "$PKG/resources"
+# The certificate authorities to trust on Windows (see third_party/ca).
+mkdir -p "$PKG/resources"
+cp -f third_party/ca/cacert.pem "$PKG/resources/cacert.pem"
 copy_lib linux-x64/libcurl.so x86_64-linux libcurl.so
 copy_lib win-x64/libcurl.dll x86_64-win32 libcurl.dll
 if command -v zip > /dev/null; then
   rm -f "build/$KIND.lce"
-  (cd "$PKG" && zip -qr "../$KIND.lce" manifest.xml module.lcm code)
+  (cd "$PKG" && zip -qr "../$KIND.lce" manifest.xml module.lcm code resources)
 fi
 echo "built $PKG"
