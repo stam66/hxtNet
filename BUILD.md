@@ -14,6 +14,29 @@ HXT=/path/to/HyperXTalk ./build.sh
 `build/com.hyperxtalk.library.net` and a `.lce`, and copies in the libcurl
 for each platform from `third_party`.
 
+## Built on GitHub
+
+`.github/workflows/build.yml` runs on every push, so that nothing in a
+release has to be built by hand:
+
+- the libcurl for macOS is built from source by
+  `tools/build-mac-libcurl.sh`, and the two Linux stubs with gcc;
+- the libcurl for Windows is compared, byte for byte, with the curl
+  project's download named in `third_party/win-x64/README.md`;
+- the module is compiled with the `lc-compile` of the released HyperXTalk;
+- the library, tsNet and SFTP/FTPS checks are run in the released
+  HyperXTalk engine on macOS, Linux and Windows (the SFTP/FTPS step uses a
+  public server, so its failure does not stop a build).
+
+Each run keeps the `.lce` and the test kit it built as artifacts, and its
+log gives the SHA-256 of the libcurl it built. Pushing a tag like `v0.3.5`
+also drafts a release with those files and `tsnet.hyperxtalkscript`; write
+its notes and publish it on GitHub.
+
+A build on another machine does not give the same bytes as the workflow's
+(the compiler and the date differ), but the same script gives a library with
+the same functions and the same dependencies.
+
 ## Running the tests
 
 ```
