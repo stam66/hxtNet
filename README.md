@@ -46,17 +46,18 @@ The protocols depend on the libcurl in use:
 | Linux | yes | yes | yes | yes | yes |
 | Windows | yes | yes | yes | yes | yes |
 
-- **macOS:** the libcurl that comes with macOS has no SFTP, and its FTPS
-  downloads from one public test server failed, so the extension carries
-  its own. Certificates are checked against the Mac's keychain, as before.
-- **Windows:** FTP and SMTP pass the checks; FTPS and SFTP are in the
-  shipped libcurl but have not been tried against a server.
+- **macOS:** the libcurl that comes with macOS has no SFTP, so the
+  extension carries its own. Certificates are checked against the Mac's
+  keychain, as before.
 - **SFTP** trusts a server the first time it is met and holds it to its
   key after that, the same on every platform: see "Which SFTP servers are
   trusted" below.
+- **FTPS** works with nothing set on every platform; on Windows it is held
+  to TLS 1.2: see "FTPS and TLS versions" below.
 
-Tested headless, and from the test stack in the IDE; not yet in a
-standalone.
+SFTP and FTPS have been tried against one public test server, on all
+three platforms. Tested headless, and from the test stack in the IDE; not
+yet in a standalone.
 
 ## Handlers
 
@@ -112,14 +113,15 @@ HXT=/path/to/HyperXTalk ./build.sh
 `build/com.hyperxtalk.library.net` and a `.lce`. `test/run.sh` starts local
 HTTP, FTP and mail servers (`test/server.py`, needs python3) and runs about
 135 checks in a headless engine. `./test/run.sh tsnet` runs the 72 checks of
-the tsNet layer, and `./test/run.sh sftp` tries SFTP and FTPS against a
-public test server, which needs the internet.
+the tsNet layer, and `./test/run.sh sftp` runs about 30 checks of SFTP and
+FTPS against a public test server, which needs the internet.
 
 On Windows, with the built `build` folder copied over and python installed:
 
 ```
 powershell -ExecutionPolicy Bypass -File test\run.ps1 -Engine "C:\path\to\HyperXTalk.exe"
 powershell -ExecutionPolicy Bypass -File test\run.ps1 -Engine "C:\path\to\HyperXTalk.exe" -Script tsnet
+powershell -ExecutionPolicy Bypass -File test\run.ps1 -Engine "C:\path\to\HyperXTalk.exe" -Script sftp
 ```
 
 To run the checks on Linux from a Mac (needs Docker and the `hxtweb-engine`
@@ -173,7 +175,8 @@ system where there is none.
   OpenSSL, libssh2 and nghttp2 linked into it, built from their source
   releases by `tools/build-mac-libcurl.sh` for macOS 12 and Apple Silicon.
   It depends only on macOS itself and checks certificates against the
-  Mac's own trust settings. Without the file the system's libcurl is used,
+  Mac's own trust settings. curl carries one fix of ours, for FTPS (see
+  "FTPS and TLS versions"). Without the file the system's libcurl is used,
   which has no SFTP. An app that carries it must sign it with the app's
   own identity.
 
@@ -238,7 +241,6 @@ it alone, write its answer to a file, and report its progress:
 | `certificateFile` | certificate authorities for this request |
 | `proxy`, `noProxy`, `proxyUsername`, `proxyPassword` | a proxy for this request |
 | `username`, `password` | for a server that asks for them |
-
 | `range`, `resumeFrom` | part of a download; `resumeFrom` with `file` adds to the file that is there |
 | `cookies`, `cookieFile`, `cookieJar` | cookies to send, a file to read them from, a file to write them to |
 | `userAgent`, `referer`, `failOnHTTPError` | |
@@ -280,7 +282,7 @@ why and `pInfo["curlCode"]` is libcurl's number for it.
 | `tlsMin`, `tlsMax` | `1.2` or `1.3`: the oldest and newest TLS to use, for any encrypted connection |
 | `activePort`, `ascii` | active FTP; transfer as text |
 | `privateKeyFile`, `publicKeyFile`, `keyPassphrase` | a key for SFTP |
-| `hostKeyCheck`, `knownHostsFile`, `hostKeyMD5` | which SFTP servers to trust (below) |
+| `hostKeyCheck`, `knownHostsFile`, `hostKeySHA256`, `hostKeyMD5` | which SFTP servers to trust (below) |
 
 A connection to an FTP server is kept and used again, and the server
 remembers the folder it was left in, so give full paths in `commands`.
@@ -325,11 +327,20 @@ keys above do. None of these is part of tsNet.
 
 Many FTP servers send a file only over a data connection that reuses the
 TLS session of the control connection, and cut the transfer short
-otherwise ("transfer closed with ... bytes remaining to read"). The
-libcurl for Windows is built on LibreSSL, which cannot reuse a TLS 1.3
-session, so on Windows the library holds FTP and FTPS to TLS 1.2 unless
-the request sets `tlsMin` or `tlsMax` itself. TLS 1.2 is still a sound
-protocol; nothing else is affected.
+otherwise ("transfer closed with ... bytes remaining to read"). Two of
+the libcurl builds needed help with that:
+
+- **Windows:** the libcurl is built on LibreSSL, which cannot reuse a TLS
+  1.3 session, so the library holds FTP and FTPS to TLS 1.2 unless the
+  request sets `tlsMin` or `tlsMax` itself. TLS 1.2 is still a sound
+  protocol; nothing else is affected. Asking for TLS 1.3 with `tlsMin`
+  brings the problem back.
+- **macOS:** curl 8.23.0, when it checks certificates against the
+  keychain, never reuses a TLS 1.2 session. The libcurl in the extension
+  is built with a fix (`tools/curl-sectrust-session.patch`), reported to
+  the curl project as [issue 24345](https://github.com/curl/curl/issues/24345);
+  the patch can go once a curl release has one.
+- **Linux:** the system's libcurl is not affected.
 
 ## Mail
 
@@ -377,23 +388,27 @@ and a script written for tsNet runs as it is:
   the settings `max_recv_speed`, `max_send_speed`, `proxy_http_10` and
   `trace`.
 - **Different:** an SFTP server whose key has changed since it was first
-  met is refused (see "Which SFTP servers are trusted"). The `Sync` handlers block, and no messages are handled
-  while they wait. `tsNetVersion()` names hxtNet and its libcurl. Error
+  met is refused (see "Which SFTP servers are trusted"). The `Sync`
+  handlers block, and no messages are handled while they wait. `tsNetVersion()` names hxtNet and its libcurl. Error
   texts start `tsneterr: (N)` with libcurl's number, but the words after it
   are libcurl's own.
 
 ## What is left
 
-- **Windows:** a standalone, to confirm the certificate list goes with it; a
-  network with its own root certificate in the Windows store.
-- FTPS and SFTP have not been tried on Windows (`test\run.ps1 -Script sftp`).
-- SFTP and FTPS have been tried on macOS and Linux, against one public test
-  server, with a password; SFTP key files are untested.
-- macOS: the shipped libcurl is for Apple Silicon only, and has not been
-  tried in a signed, notarised standalone.
+Not yet tried:
+
+- A standalone, on each platform. On macOS that means a signed, notarised
+  app, which must sign the libcurl it carries; on Windows, confirming the
+  certificate list goes with it.
+- Windows on a network with its own root certificate in the Windows store.
+- SFTP with key files (`privateKeyFile` and the rest), and SCP; SFTP has
+  only been tried with a password, against one public test server.
+
+Not yet built:
+
 - Uploading a file without reading it into memory first.
 - Limits on transfer speed, and the debug callback of tsNet.
-- Trying it in a standalone, on each platform.
+- A libcurl for Intel Macs; the one shipped is for Apple Silicon only.
 - An ARM build of Windows would need its own `code` folder.
 
 ## Licence
