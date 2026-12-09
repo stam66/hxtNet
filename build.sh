@@ -3,7 +3,8 @@
 # a .lce.  The module is bytecode, the same file on every platform.  Native
 # code goes in code/<processor>-<platform>, where the engine looks for the
 # library the bindings name ("libcurl"):
-#   macOS    nothing: the system's libcurl is used
+#   macOS    a libcurl with SFTP (third_party/mac-arm64/libcurl.dylib, see
+#            tools/build-mac-libcurl.sh); without it the system's is used
 #   Linux    a stub that pulls in the system's libcurl.so.4
 #            (third_party/linux-x64/libcurl.so, see tools/build-linux-stub.sh)
 #   Windows  a real libcurl (third_party/win-x64/libcurl.dll), if present
@@ -31,6 +32,7 @@ rm -rf "$PKG/code" "$PKG/resources"
 # The certificate authorities to trust on Windows (see third_party/ca).
 mkdir -p "$PKG/resources"
 cp -f third_party/ca/cacert.pem "$PKG/resources/cacert.pem"
+copy_lib mac-arm64/libcurl.dylib arm64-mac libcurl.dylib
 copy_lib linux-x64/libcurl.so x86_64-linux libcurl.so
 copy_lib linux-arm64/libcurl.so arm64-linux libcurl.so
 copy_lib win-x64/libcurl.dll x86_64-win32 libcurl.dll

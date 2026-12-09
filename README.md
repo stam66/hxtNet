@@ -33,7 +33,7 @@ functions of the engine itself, nothing from a C runtime.
 
 | Platform | libcurl comes from | State |
 |---|---|---|
-| macOS (arm64) | the system | all checks pass |
+| macOS (arm64) | a `libcurl.dylib` in the extension (curl 8.23.0, built by `tools/build-mac-libcurl.sh`) | all checks pass |
 | Linux (x86_64) | the system's `libcurl.so.4`, through a stub in the extension | all checks pass in a Docker container |
 | Linux (arm64) | the same, with an ARM stub | all checks pass (Ubuntu 26.04 VM, engine built from upstream PR 619) |
 | Windows (x86_64) | a `libcurl.dll` in the extension (curl 8.23.0, the curl project's own build) | all checks pass (Windows 11, Debug engine); HTTPS works from the test stack |
@@ -42,17 +42,22 @@ The protocols depend on the libcurl in use:
 
 | Platform | HTTP, HTTPS | FTP | FTPS | SFTP | SMTP |
 |---|---|---|---|---|---|
-| macOS | yes | yes | see below | no | yes |
+| macOS | yes | yes | yes | yes | yes |
 | Linux | yes | yes | yes | yes | yes |
 | Windows | yes | yes | yes | yes | yes |
 
-- **macOS:** the system's libcurl is built without SFTP, and its FTPS
-  downloads from one public test server ended "transfer closed with bytes
-  remaining" (the system's own `curl` command does the same).
+- **macOS:** the libcurl that comes with macOS has no SFTP, and its FTPS
+  downloads from one public test server failed, so the extension carries
+  its own. Certificates are checked against the Mac's keychain, as before.
 - **Windows:** FTP and SMTP pass the checks; FTPS and SFTP are in the
   shipped libcurl but have not been tried against a server.
 - **SFTP on Linux** refuses a server it does not know: the server must be
-  in `~/.ssh/known_hosts`, or the request must give `hostKeyMD5`.
+  in `~/.ssh/known_hosts`, or the request must give `hostKeyMD5`. macOS
+  and Windows accept any server unless `hostKeyMD5` is given.
+- **`hostKeyMD5`** is the fingerprint of the key the server shows that
+  platform, and a server has several: against one test server macOS was
+  shown the ECDSA key and Linux the Ed25519 one. A wrong fingerprint is
+  refused with an error that names the right one.
 
 Tested headless, and from the test stack in the IDE; not yet in a
 standalone.
@@ -157,6 +162,7 @@ presses its buttons.
 com.hyperxtalk.library.net.lce
   manifest.xml
   module.lcm                      the same file on every platform
+  code/arm64-mac/libcurl.dylib    a real libcurl, 5.3 MB
   code/x86_64-linux/libcurl.so    a stub: see below
   code/arm64-linux/libcurl.so     the same stub for ARM
   code/x86_64-win32/libcurl.dll   a real libcurl, 3.7 MB
@@ -164,7 +170,15 @@ com.hyperxtalk.library.net.lce
 
 The bindings name the library `libcurl`. The engine loads it from the
 extension's `code` folder for the platform it is running on, and from the
-system where there is none, which is the case on macOS.
+system where there is none.
+
+- **macOS:** `third_party/mac-arm64/libcurl.dylib` is curl 8.23.0 with
+  OpenSSL, libssh2 and nghttp2 linked into it, built from their source
+  releases by `tools/build-mac-libcurl.sh` for macOS 12 and Apple Silicon.
+  It depends only on macOS itself and checks certificates against the
+  Mac's own trust settings. Without the file the system's libcurl is used,
+  which has no SFTP. An app that carries it must sign it with the app's
+  own identity.
 
 - **Linux:** systems have libcurl as `libcurl.so.4`, a name the engine does
   not look for. `code/x86_64-linux/libcurl.so` (and `code/arm64-linux`) is a small library with no
@@ -328,9 +342,10 @@ and a script written for tsNet runs as it is:
 - **Windows:** a standalone, to confirm the certificate list goes with it; a
   network with its own root certificate in the Windows store.
 - FTPS and SFTP have not been tried on Windows.
-- SFTP has been tried on Linux only, against one public test server, with
-  a password; key files are untested. macOS has no SFTP unless a libcurl
-  built with it is shipped in the extension.
+- SFTP and FTPS have been tried on macOS and Linux, against one public test
+  server, with a password; SFTP key files are untested.
+- macOS: the shipped libcurl is for Apple Silicon only, and has not been
+  tried in a signed, notarised standalone.
 - Uploading a file without reading it into memory first.
 - Limits on transfer speed, and the debug callback of tsNet.
 - Trying it in a standalone, on each platform.
@@ -340,5 +355,6 @@ and a script written for tsNet runs as it is:
 
 hxtNet is under the MIT licence: see `LICENSE`. The libcurl shipped for
 Windows and the libraries built into it have their own licences, in
-`third_party/win-x64/licenses`, and the certificate list in
+`third_party/win-x64/licenses`, as do those built into the one for macOS,
+in `third_party/mac-arm64/licenses`, and the certificate list in
 `third_party/ca` is Mozilla's (see the README beside it).
