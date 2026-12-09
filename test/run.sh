@@ -32,7 +32,8 @@ export HXTNET_FTPROOT="$ROOT/build/test/ftproot"
 ${PYTHON:-python3} test/server.py > build/test/port &
 server=$!
 trap 'kill $server 2> /dev/null' EXIT
-for i in $(seq 50); do [ "$(wc -l < build/test/port)" -ge 3 ] && break; sleep 0.1; done
+for i in $(seq 300); do [ "$(wc -l < build/test/port)" -ge 3 ] && break; sleep 0.1; done
+if [ "$(wc -l < build/test/port)" -lt 3 ]; then echo "FAILED: the test server did not start"; exit 1; fi
 export HXTNET_BASE="http://127.0.0.1:$(head -1 build/test/port)"
 export HXTNET_FTP="127.0.0.1:$(sed -n 2p build/test/port)"
 export HXTNET_MAIL="127.0.0.1:$(sed -n 3p build/test/port)"
