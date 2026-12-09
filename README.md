@@ -110,8 +110,14 @@ install it in HyperXTalk as an extension. The same file serves every
 platform. For scripts written for tsNet, take `tsnet.hyperxtalkscript`
 from the same release.
 
-To build the library from source, run its tests or rebuild the libcurl it
-carries, see [BUILD.md](BUILD.md).
+- **Linux** uses the system's libcurl, `libcurl.so.4`. A system that has
+  only the GnuTLS build (`libcurl-gnutls.so.4`) needs the `libcurl4`
+  package.
+- **macOS and Windows** use a libcurl inside the extension. A Mac app that
+  carries it must sign it with the app's own identity.
+
+To build the library from source or run its tests, and for how it works
+and how it is packaged, see [BUILD.md](BUILD.md).
 
 ## Trying it by hand
 
@@ -126,58 +132,6 @@ The stack loads the library from `../build`, or from a folder
 as `hxtNet-test-kit.zip`: the stack, the built library and a README.
 Unzip it on a Mac, Windows or Linux machine and open the stack in
 HyperXTalk.
-
-## How it is packaged
-
-```
-com.hyperxtalk.library.net.lce
-  manifest.xml
-  module.lcm                      the same file on every platform
-  code/arm64-mac/libcurl.dylib    a real libcurl, 5.3 MB
-  code/x86_64-linux/libcurl.so    a stub: see below
-  code/arm64-linux/libcurl.so     the same stub for ARM
-  code/x86_64-win32/libcurl.dll   a real libcurl, 3.7 MB
-```
-
-The bindings name the library `libcurl`. The engine loads it from the
-extension's `code` folder for the platform it is running on, and from the
-system where there is none.
-
-- **macOS:** `third_party/mac-arm64/libcurl.dylib` is curl 8.23.0 with
-  OpenSSL, libssh2 and nghttp2 linked into it, built from their source
-  releases for macOS 12 and Apple Silicon.
-  It depends only on macOS itself and checks certificates against the
-  Mac's own trust settings. curl carries one fix of ours, for FTPS (see
-  "FTPS and TLS versions"). Without the file the system's libcurl is used,
-  which has no SFTP. An app that carries it must sign it with the app's
-  own identity.
-
-- **Linux:** systems have libcurl as `libcurl.so.4`, a name the engine does
-  not look for. `code/x86_64-linux/libcurl.so` (and `code/arm64-linux`) is a small library with no
-  code in it, only a dependency on `libcurl.so.4`, so loading it brings in
-  the system's libcurl. A system
-  that has only the GnuTLS build (`libcurl-gnutls.so.4`) needs the
-  `libcurl4` package.
-- **Windows:** has `curl.exe` but no `libcurl.dll`, so one is shipped:
-  `third_party/win-x64/libcurl.dll`, from the curl project's official
-  Windows build (see the README beside it for the source and checksum). It
-  needs only Windows' own DLLs. It has no list of certificate authorities,
-  and Windows keeps only the root certificates it has already needed, so the
-  extension carries Mozilla's list (`resources/cacert.pem`, from
-  `third_party/ca`). The library reads it and hands it to libcurl from
-  memory, together with what Windows has. Replace the file with a newer one
-  from time to time.
-
-## How it works
-
-- libcurl's multi interface runs the transfers. A script-only stack the
-  library creates (`revHXTNetTicker`) sends itself a message every 10
-  milliseconds while any request is active, and each time the library moves
-  the transfers along and posts the callbacks of those that have finished.
-- `curl_easy_setopt` is variadic; LCB can call it, but each extra argument
-  must be a variable of a C type.
-- libcurl hands over the response through two LCB handlers passed to it as
-  C callbacks.
 
 ## A request as an array
 
