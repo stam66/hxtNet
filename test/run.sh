@@ -3,6 +3,7 @@
 # Exits non-zero if a check fails.  Needs python3.
 #   ./build.sh && ./test/run.sh
 #   ./test/run.sh tsnet        the checks of the tsNet layer (src/tsnet.hyperxtalkscript)
+#   ./test/run.sh sftp         SFTP and FTPS against a public test server (needs the internet)
 #   ./test/run.sh build_demo   rebuild demo/hxtNetTest.hyperxtalk from its script file
 #   ./test/run.sh demo         open that stack off screen, press its buttons, snapshot it
 #                              (build/test/demo.log, demo.png; needs the internet)
@@ -18,6 +19,7 @@ LOG=headless
 if [ "$1" = build_demo ]; then SCRIPT=build_demo; LOG=build_demo; rm -f demo/hxtNetTest.hyperxtalk; fi
 if [ "$1" = demo ]; then SCRIPT=demo_check; LOG=demo; fi
 if [ "$1" = tsnet ]; then SCRIPT=tsnet; LOG=tsnet; fi
+if [ "$1" = sftp ]; then SCRIPT=sftp; LOG=sftp; fi
 mkdir -p build/test
 rm -f "build/test/$LOG.log" build/test/port
 

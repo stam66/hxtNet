@@ -7,7 +7,8 @@
 param(
   [string]$Engine = "$env:USERPROFILE\Developer\HyperXTalk\build-win-x86_64\hyperxtalk\Debug\HyperXTalk.exe",
   [string]$Python = "python",
-  # "headless" for the library's checks, "tsnet" for the tsNet layer's
+  # "headless" for the library's checks, "tsnet" for the tsNet layer's,
+  # "sftp" for SFTP and FTPS against a public test server
   [string]$Script = "headless"
 )
 $root = Split-Path -Parent $PSScriptRoot

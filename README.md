@@ -51,13 +51,9 @@ The protocols depend on the libcurl in use:
   its own. Certificates are checked against the Mac's keychain, as before.
 - **Windows:** FTP and SMTP pass the checks; FTPS and SFTP are in the
   shipped libcurl but have not been tried against a server.
-- **SFTP on Linux** refuses a server it does not know: the server must be
-  in `~/.ssh/known_hosts`, or the request must give `hostKeyMD5`. macOS
-  and Windows accept any server unless `hostKeyMD5` is given.
-- **`hostKeyMD5`** is the fingerprint of the key the server shows that
-  platform, and a server has several: against one test server macOS was
-  shown the ECDSA key and Linux the Ed25519 one. A wrong fingerprint is
-  refused with an error that names the right one.
+- **SFTP** trusts a server the first time it is met and holds it to its
+  key after that, the same on every platform: see "Which SFTP servers are
+  trusted" below.
 
 Tested headless, and from the test stack in the IDE; not yet in a
 standalone.
@@ -116,7 +112,8 @@ HXT=/path/to/HyperXTalk ./build.sh
 `build/com.hyperxtalk.library.net` and a `.lce`. `test/run.sh` starts local
 HTTP, FTP and mail servers (`test/server.py`, needs python3) and runs about
 135 checks in a headless engine. `./test/run.sh tsnet` runs the 72 checks of
-the tsNet layer.
+the tsNet layer, and `./test/run.sh sftp` tries SFTP and FTPS against a
+public test server, which needs the internet.
 
 On Windows, with the built `build` folder copied over and python installed:
 
@@ -280,12 +277,49 @@ why and `pInfo["curlCode"]` is libcurl's number for it.
 | `commands`, `commandsAfter` | commands for the server, one per line, before and after the transfer |
 | `noTransfer` | true to carry out the commands and transfer nothing |
 | `useTLS` | `all` to insist on encryption on an `ftp://` URL, or `control`, or `try` |
+| `tlsMin`, `tlsMax` | `1.2` or `1.3`: the oldest and newest TLS to use, for any encrypted connection. An FTPS server that cuts downloads short ("transfer closed with ... bytes remaining") may work at the other version |
 | `activePort`, `ascii` | active FTP; transfer as text |
 | `privateKeyFile`, `publicKeyFile`, `keyPassphrase` | a key for SFTP |
-| `hostKeyMD5`, `knownHostsFile` | which SFTP servers to trust |
+| `hostKeyCheck`, `knownHostsFile`, `hostKeyMD5` | which SFTP servers to trust (below) |
 
 A connection to an FTP server is kept and used again, and the server
 remembers the folder it was left in, so give full paths in `commands`.
+
+### Which SFTP servers are trusted
+
+The rule is the same on macOS, Windows and Linux, and is the one `ssh`
+follows: a server is trusted the first time it is met, and its key is
+recorded in a known hosts file. From then on, a server at that address
+that shows another key is refused (`pInfo["curlCode"]` is 60), because it
+may be someone standing in for the real one.
+
+| Key | Meaning |
+|---|---|
+| `hostKeyCheck` | `firstUse` (the default); `strict` to refuse any server not in the file already; `off` to connect to any server |
+| `knownHostsFile` | the known hosts file; the default is `.hxtnet/known_hosts` in the home folder |
+| `hostKeySHA256`, `hostKeyMD5` | a fingerprint of the server's key, as `ssh` prints it (`SHA256:...`, or 32 hexadecimal digits with or without colons); only a server with that key is accepted and the file is not looked at |
+
+- The file is the library's own, not `ssh`'s `~/.ssh/known_hosts`; name
+  that one in `knownHostsFile` to use it.
+- When a server's key really has changed, remove its line from the file.
+  The error says which file, and gives the fingerprints of the key the
+  server showed.
+- `firstUse` cannot tell an impostor from the real server on the first
+  connection. Where that matters, use `strict` with a file made
+  beforehand (`ssh-keyscan host`), or a fingerprint.
+- The library works fingerprints out itself, so they do not depend on what
+  the libcurl in use can do (the one shipped for Windows cannot do MD5).
+- A server has several keys and which one it shows depends on the
+  platform (one test server showed macOS and Windows its ECDSA key and
+  Linux its Ed25519 key), so a fingerprint that works on one may be
+  refused on another; the error gives the one that was shown.
+
+The tsNet layer follows the same rule, which is stricter than tsNet
+itself: tsNet connects to any server unless the `ssh_host_public_key`
+setting gives a fingerprint. `tsNetVerifySSHHostKey false` brings that
+back for all transfers, and the settings `host_key_check`,
+`known_hosts_file` and `host_key_sha256` do for one transfer what the
+keys above do. None of these is part of tsNet.
 
 ## Mail
 
@@ -332,7 +366,8 @@ and a script written for tsNet runs as it is:
   `tsNetGenerateKey`, `tsNetSSLNoRevoke`, `tsNetLibUrlReuseConnection`, and
   the settings `max_recv_speed`, `max_send_speed`, `proxy_http_10` and
   `trace`.
-- **Different:** the `Sync` handlers block, and no messages are handled
+- **Different:** an SFTP server whose key has changed since it was first
+  met is refused (see "Which SFTP servers are trusted"). The `Sync` handlers block, and no messages are handled
   while they wait. `tsNetVersion()` names hxtNet and its libcurl. Error
   texts start `tsneterr: (N)` with libcurl's number, but the words after it
   are libcurl's own.
@@ -341,7 +376,7 @@ and a script written for tsNet runs as it is:
 
 - **Windows:** a standalone, to confirm the certificate list goes with it; a
   network with its own root certificate in the Windows store.
-- FTPS and SFTP have not been tried on Windows.
+- FTPS and SFTP have not been tried on Windows (`test\run.ps1 -Script sftp`).
 - SFTP and FTPS have been tried on macOS and Linux, against one public test
   server, with a password; SFTP key files are untested.
 - macOS: the shipped libcurl is for Apple Silicon only, and has not been

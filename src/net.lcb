@@ -131,12 +131,16 @@ constant kOptProxyAuth is 111
 constant kOptHeaderOpt is 229
 constant kOptTimeCondition is 33
 constant kOptTimeValue is 34
+constant kOptSshKnownHosts is 10183
+constant kOptSshKeyFunction is 20184
+constant kOptSshKeyData is 10185
+constant kOptSslVersion is 32
 
 -- Settings of a request that are handed to libcurl as they are:
 -- "name:option:kind", where the kind is s for text, l for a number, b for
 -- true (given as 1), z for true (given as 0) and L for a list, one entry
 -- per line.
-constant kPlainSettings is "useragent:10018:s,referer:10016:s,cookies:10022:s,cookiefile:10031:s,cookiejar:10082:s,cookielist:10135:s,failonhttperror:45:b,range:10007:s,resumefrom:21:l,listnames:48:b,createdirs:110:b,activeport:10017:s,ascii:53:b,commands:10028:L,commandsafter:10039:L,mailfrom:10186:s,mailto:10187:L,privatekeyfile:10153:s,publickeyfile:10152:s,keypassphrase:10026:s,knownhostsfile:10183:s,hostkeymd5:10162:s,noreuse:75:b,interface:10062:s,resolve:10203:L,ignorecontentlength:136:b,tcpkeepalive:213:b,tcpkeepidle:214:l,tcpkeepinterval:215:l,maxfilesize:114:l,disableepsv:85:z,disableeprt:106:z,skippasvip:137:b,usepret:188:b,ftpalternativeuser:10147:s,sslciphers:10083:s,unrestrictedauth:105:b,proxyheaders:10228:L,proxytunnel:61:b,pathasis:234:b,transferencoding:207:b,expect100timeout:227:l,localport:139:l,localportrange:140:l,postredirect:161:l,sessioncookies:96:b,notransfer:44:b,lowspeedlimit:19:l,dnscachetimeout:92:l,accepttimeout:212:l,suppressconnectheaders:265:b"
+constant kPlainSettings is "useragent:10018:s,referer:10016:s,cookies:10022:s,cookiefile:10031:s,cookiejar:10082:s,cookielist:10135:s,failonhttperror:45:b,range:10007:s,resumefrom:21:l,listnames:48:b,createdirs:110:b,activeport:10017:s,ascii:53:b,commands:10028:L,commandsafter:10039:L,mailfrom:10186:s,mailto:10187:L,privatekeyfile:10153:s,publickeyfile:10152:s,keypassphrase:10026:s,noreuse:75:b,interface:10062:s,resolve:10203:L,ignorecontentlength:136:b,tcpkeepalive:213:b,tcpkeepidle:214:l,tcpkeepinterval:215:l,maxfilesize:114:l,disableepsv:85:z,disableeprt:106:z,skippasvip:137:b,usepret:188:b,ftpalternativeuser:10147:s,sslciphers:10083:s,unrestrictedauth:105:b,proxyheaders:10228:L,proxytunnel:61:b,pathasis:234:b,transferencoding:207:b,expect100timeout:227:l,localport:139:l,localportrange:140:l,postredirect:161:l,sessioncookies:96:b,notransfer:44:b,lowspeedlimit:19:l,dnscachetimeout:92:l,accepttimeout:212:l,suppressconnectheaders:265:b"
 
 constant kInfoResponseCode is 2097154
 -- These give a curl_off_t, which is 8 bytes everywhere.
@@ -192,6 +196,12 @@ private foreign handler MCStreamRead(in pStream as Pointer, in pBuffer as Pointe
    binds to "MCStreamRead"
 private foreign handler MCValueRelease(in pValue as Pointer) returns nothing \
    binds to "MCValueRelease"
+-- MCStreamRead into a variable, which is how a pointer or a size is read
+-- out of a C struct.
+private foreign handler StreamReadPointer(in pStream as Pointer, out rValue as Pointer, in pAmount as UIntSize) returns CBool \
+   binds to "MCStreamRead"
+private foreign handler StreamReadSize(in pStream as Pointer, out rValue as UIntSize, in pAmount as UIntSize) returns CBool \
+   binds to "MCStreamRead"
 
 -- MCDataCreateWithBytes given the address of a pointer variable: the bytes
 -- of the pointer itself, used to tell one libcurl handle from another.
@@ -226,6 +236,9 @@ private variable mBodyFunction as Pointer
 private variable mHeadFunction as Pointer
 private variable mDebugFunction as Pointer
 private variable mReadFunction as Pointer
+private variable mHostKeyFunction as Pointer
+private variable mKnownHosts as optional String
+private variable mKnownHostsFolder as String
 private variable mPlainSettings as Array
 private variable mSentChunks as Array
 private variable mSyncMulti as optional Pointer
@@ -334,6 +347,122 @@ private handler OnReadData(in pBuffer as Pointer, in pSize as UIntSize, in pCoun
    return tWanted
 end handler
 
+-- The script that works out the fingerprints of a server's key: the MD5
+-- one as 32 hexadecimal digits and the SHA-256 one in base64 without its
+-- padding, as ssh prints them.  The key comes as it is or in base64.
+constant kFingerprintScript is "local tKey, tHex\nput param(1) into tKey\nif byte 1 to 4 of tKey is \qAAAA\q then put base64Decode(tKey) into tKey\nget binaryDecode(\qH*\q, md5Digest(tKey), tHex)\nget base64Encode(messageDigest(tKey, \qsha-256\q))\nreplace \q=\q with empty in it\nreplace return with empty in it\nreturn tHex && it"
+
+-- The fingerprints of the key an SFTP server has shown, as "md5 sha256",
+-- or empty if they cannot be worked out.  pFound points to a struct
+-- curl_khkey { const char *key; size_t len; enum curl_khtype keytype; }.
+private unsafe handler ShownFingerprints(in pFound as optional Pointer) returns String
+   if pFound is nothing then
+      return ""
+   end if
+   variable tStruct as Pointer
+   put pFound into tStruct
+   variable tStream as Pointer
+   variable tKeyPointer as Pointer
+   variable tLength as UIntSize
+   MCMemoryInputStreamCreate(tStruct, 16, tStream)
+   StreamReadPointer(tStream, tKeyPointer, 8)
+   StreamReadSize(tStream, tLength, 8)
+   MCValueRelease(tStream)
+
+   variable tKey as optional any
+   variable tCount as Integer
+   put tLength into tCount
+   if tCount > 0 then
+      variable tKeyData as Data
+      MCDataCreateWithBytes(tKeyPointer, tCount, tKeyData)
+      put tKeyData into tKey
+   else
+      variable tKeyText as String
+      MCStringCreateWithCString(tKeyPointer, tKeyText)
+      put tKeyText into tKey
+   end if
+   variable tAnswer as optional any
+   execute script kFingerprintScript with [tKey]
+   put the result into tAnswer
+   if tAnswer is a string then
+      return tAnswer
+   end if
+   return ""
+end handler
+
+-- libcurl calls this when an SFTP server shows its key, to ask whether to
+-- go on.  pMatch is 0 if the key is the one the known hosts file has for
+-- that server, 1 if the file has another and 2 if the server is not in it.
+-- pUser is the connection id.  The answer is 1 to go on, 0 to go on and
+-- add the server to the file, and 2 to refuse.  Deciding here is what
+-- makes the rule the same whichever SSH library the libcurl in use was
+-- built with, and whether or not that library can work out a fingerprint.
+private handler OnHostKey(in pEasy as Pointer, in pKnown as optional Pointer, in pFound as optional Pointer, in pMatch as CInt, in pUser as UIntPtr) returns CInt
+   variable tKey as String
+   put TransferKey(pUser) into tKey
+   if tKey is not among the keys of mTransfers then
+      return 2
+   end if
+   variable tCheck as String
+   put mTransfers[tKey]["hostCheck"] into tCheck
+   variable tWantMD5 as String
+   variable tWantSHA as String
+   put mTransfers[tKey]["hostKeyMD5"] into tWantMD5
+   put mTransfers[tKey]["hostKeySHA256"] into tWantSHA
+
+   variable tAnswer as Integer
+   put 2 into tAnswer
+   if tWantMD5 is not "" or tWantSHA is not "" then
+      -- Only the server with that fingerprint will do.
+      variable tShown as String
+      unsafe
+         put ShownFingerprints(pFound) into tShown
+      end unsafe
+      put tShown into mTransfers[tKey]["shownKey"]
+      variable tParts as List
+      split tShown by " " into tParts
+      if the number of elements in tParts is 2 then
+         if (tWantMD5 is "" or tWantMD5 is tParts[1]) and (tWantSHA is "" or tWantSHA is tParts[2]) then
+            put 1 into tAnswer
+         end if
+      end if
+      return tAnswer
+   end if
+
+   if pMatch is 0 or tCheck is "off" then
+      put 1 into tAnswer
+   else if pMatch is 2 and tCheck is not "strict" then
+      put 0 into tAnswer
+   end if
+   if tAnswer is 2 then
+      unsafe
+         put ShownFingerprints(pFound) into mTransfers[tKey]["shownKey"]
+      end unsafe
+   end if
+   return tAnswer
+end handler
+
+-- The library's own known hosts file: .hxtnet/known_hosts in the home
+-- folder.  The folder is made, if it is not there, when pMake is true,
+-- which it is when a server may be added to the file.
+private handler DefaultKnownHosts(in pMake as Boolean) returns String
+   if mKnownHosts is nothing then
+      variable tHome as optional any
+      execute script "return specialFolderPath(\qhome\q)"
+      put the result into tHome
+      put "" into mKnownHosts
+      put "" into mKnownHostsFolder
+      if tHome is a string then
+         put tHome & "/.hxtnet" into mKnownHostsFolder
+         put mKnownHostsFolder & "/known_hosts" into mKnownHosts
+      end if
+   end if
+   if pMake and mKnownHostsFolder is not "" then
+      execute script "if there is not a folder param(1) then create folder param(1)" with [mKnownHostsFolder]
+   end if
+   return mKnownHosts
+end handler
+
 private handler EnsureInitialised() returns nothing
    if mInitialised then
       return
@@ -346,6 +475,7 @@ private handler EnsureInitialised() returns nothing
       MCHandlerGetFunctionPtr(OnHeaderData, mHeadFunction)
       MCHandlerGetFunctionPtr(OnDebugData, mDebugFunction)
       MCHandlerGetFunctionPtr(OnReadData, mReadFunction)
+      MCHandlerGetFunctionPtr(OnHostKey, mHostKeyFunction)
    end unsafe
    if mMulti is nothing then
       throw "net: could not start libcurl"
@@ -355,6 +485,7 @@ private handler EnsureInitialised() returns nothing
       put kMaxHostConnections into tLimit
       curl_multi_setopt(mMulti, kMultiOptMaxHostConnections, tLimit)
    end unsafe
+   put nothing into mKnownHosts
    put the empty array into mPlainSettings
    variable tEntry as String
    variable tEntries as List
@@ -910,6 +1041,73 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
       put tListPointer into tTransfer["headerList"]
    end if
 
+   -- SFTP and SCP: which servers to trust.  Unless a fingerprint is given,
+   -- a server is looked up in the known hosts file; one that is not there
+   -- is added to it and trusted, or refused, as the request says.
+   variable tLowerURL as String
+   put the lower of pURL into tLowerURL
+   if tLowerURL begins with "sftp://" or tLowerURL begins with "scp://" then
+      variable tCheck as String
+      put the lower of SettingText(pSettings, "hostkeycheck", "firstuse") into tCheck
+      put tCheck into tTransfer["hostCheck"]
+      -- Fingerprints, as they are compared: MD5 as 32 hexadecimal digits,
+      -- SHA-256 in base64 with no padding.
+      variable tFingerprint as String
+      put the lower of SettingText(pSettings, "hostkeymd5", "") into tFingerprint
+      replace ":" with "" in tFingerprint
+      replace " " with "" in tFingerprint
+      if tFingerprint begins with "md5" then
+         delete char 1 to 3 of tFingerprint
+      end if
+      put tFingerprint into tTransfer["hostKeyMD5"]
+      variable tHasFingerprint as Boolean
+      put tFingerprint is not "" into tHasFingerprint
+      put SettingText(pSettings, "hostkeysha256", "") into tFingerprint
+      if the lower of tFingerprint begins with "sha256:" then
+         delete char 1 to 7 of tFingerprint
+      end if
+      replace "=" with "" in tFingerprint
+      replace " " with "" in tFingerprint
+      put tFingerprint into tTransfer["hostKeySHA256"]
+      if tFingerprint is not "" then
+         put true into tHasFingerprint
+      end if
+
+      -- libcurl asks OnHostKey only when it has a known hosts file to look
+      -- in, so it is always given one.
+      variable tKnownHosts as String
+      put SettingText(pSettings, "knownhostsfile", "") into tKnownHosts
+      if tKnownHosts is "" then
+         put DefaultKnownHosts(tCheck is not "strict" and tCheck is not "off" and not tHasFingerprint) into tKnownHosts
+      end if
+      if tKnownHosts is not "" then
+         SetString(tEasy, kOptSshKnownHosts, tKnownHosts)
+      end if
+      put tKnownHosts into tTransfer["knownHosts"]
+      SetPointer(tEasy, kOptSshKeyFunction, mHostKeyFunction)
+      SetNumberAsPointer(tEasy, kOptSshKeyData, mLastId)
+   end if
+
+   -- The newest and oldest TLS to use.
+   variable tTlsVersion as Integer
+   put 0 into tTlsVersion
+   variable tTls as String
+   put SettingText(pSettings, "tlsmin", "") into tTls
+   if tTls is "1.3" then
+      put 7 into tTlsVersion
+   else if tTls is "1.2" then
+      put 6 into tTlsVersion
+   end if
+   put SettingText(pSettings, "tlsmax", "") into tTls
+   if tTls is "1.3" then
+      add 7 * 65536 to tTlsVersion
+   else if tTls is "1.2" then
+      add 6 * 65536 to tTlsVersion
+   end if
+   if tTlsVersion is not 0 then
+      SetLong(tEasy, kOptSslVersion, tTlsVersion)
+   end if
+
    variable tLists as List
    put [] into tLists
    ApplyPlainSettings(tEasy, pSettings, tLists)
@@ -1082,6 +1280,26 @@ private unsafe handler FinishTransfer(in pKey as String, in pCode as Integer, in
       MCStringCreateWithCString(tTransfer["errorBuffer"], tDetail)
       if tDetail is not "" and tDetail is not rError then
          put " (" & tDetail & ")" after rError
+      end if
+      if pCode is 60 and "knownHosts" is among the keys of tTransfer then
+         -- Said in our own words, with the fingerprints of the key the
+         -- server showed, so that the right one can be given or the known
+         -- hosts file put right.
+         variable tShown as List
+         put [] into tShown
+         if "shownKey" is among the keys of tTransfer then
+            split tTransfer["shownKey"] by " " into tShown
+         end if
+         MCStringCreateWithCString(curl_easy_strerror(pCode), rError)
+         if tTransfer["hostKeyMD5"] is not "" or tTransfer["hostKeySHA256"] is not "" then
+            put " (the SFTP server's key does not have the fingerprint given" after rError
+         else
+            put " (the SFTP server's key is not the one recorded for it, or the server is not known; the known hosts file is " & tTransfer["knownHosts"] after rError
+         end if
+         if the number of elements in tShown is 2 then
+            put "; the server showed SHA256:" & tShown[2] & ", MD5 " & tShown[1] after rError
+         end if
+         put ")" after rError
       end if
    end if
 
@@ -1264,9 +1482,22 @@ last reply code and pHeaders its replies.
 - "activePort": for active FTP, the address or "-"
 - "ascii": true to transfer as text
 - "privateKeyFile", "publicKeyFile", "keyPassphrase": a key for SFTP
-- "hostKeyMD5": the MD5 fingerprint of the SFTP server's key, 32
-  hexadecimal digits; any other server is refused
-- "knownHostsFile": a file of SFTP servers to trust
+
+An SFTP server is trusted the first time it is met, and its key is
+recorded in the known hosts file.  From then on a server at that address
+with another key is refused.
+
+- "hostKeyCheck": "firstUse" (the default); "strict" to refuse a server
+  that is not in the file already; or "off" to connect to any server
+- "knownHostsFile": the known hosts file; the default is
+  .hxtnet/known_hosts in the home folder
+- "hostKeySHA256", "hostKeyMD5": a fingerprint of the server's key, as ssh
+  prints it ("SHA256:..." or 32 hexadecimal digits).  Only a server with
+  that key is accepted, and the file is not looked at.
+
+For any encrypted connection:
+
+- "tlsMin", "tlsMax": "1.2" or "1.3", the oldest and newest TLS to use
 
 Mail (a URL starting smtp:// or smtps://).  The body or "uploadFile" is the
 message, headers and all, with lines ending CRLF.

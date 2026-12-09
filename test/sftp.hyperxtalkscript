@@ -1,0 +1,178 @@
+script "hxtNetSFTPTest"
+-- Checks SFTP, and which servers it will talk to, against a public test
+-- server (test.rebex.net), so it needs the internet and is not part of the
+-- usual run.  Run with test/run.sh sftp.  The files in test/sftp are known
+-- hosts files: one with that server's keys, one with other keys under its
+-- name, one empty.
+
+local sLog, sFailures
+
+on startup
+   put $HXTNET_OUT & "/sftp.log" into sLog
+   put empty into url ("file:" & sLog)
+   put 0 into sFailures
+   try
+      runTest
+   catch tError
+      note "ERROR" && tError
+      add 1 to sFailures
+   end try
+   note "RESULT:" && sFailures && "failed"
+   note "END"
+   if sFailures > 0 then
+      quit 1
+   end if
+   quit
+end startup
+
+command note pText
+   open file sLog for append
+   write pText & return to file sLog
+   close file sLog
+end note
+
+command check pWhat, pPassed, pDetail
+   if pPassed is true then
+      note "ok  " && pWhat & ":" && pDetail
+   else
+      note "FAIL" && pWhat & ":" && pDetail
+      add 1 to sFailures
+   end if
+end check
+
+function codeFolder
+   if the platform is "MacOS" then return the processor & "-mac"
+   if the platform is "Win32" then return the processor & "-win32"
+   return the processor & "-" & toLower(the platform)
+end codeFolder
+
+-- Whether the test file can be fetched with one setting given.
+function fetched pKey, pValue, @rError
+   local tRequest, tAnswer
+   put "sftp://demo:password@test.rebex.net/readme.txt" into tRequest["url"]
+   if pKey is not empty then put pValue into tRequest[pKey]
+   put hxtNetSendSync(tRequest) into tAnswer
+   put tAnswer["curlCode"] && tAnswer["error"] into rError
+   return tAnswer["error"] is empty and tAnswer["body"] begins with "Welcome"
+end fetched
+
+-- The same, with a known hosts file and a way of checking given.
+function fetchedWith pCheck, pFile, @rError
+   local tRequest, tAnswer
+   put "sftp://demo:password@test.rebex.net/readme.txt" into tRequest["url"]
+   put pCheck into tRequest["hostKeyCheck"]
+   put pFile into tRequest["knownHostsFile"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   put tAnswer["curlCode"] && tAnswer["error"] into rError
+   return tAnswer["error"] is empty and tAnswer["body"] begins with "Welcome"
+end fetchedWith
+
+command runTest
+   local tCode, tFiles, tError, tEcdsa, tEd25519, tAnswer, tHeaders, tOut, tResult, tBytes, tSettings, tData
+
+   put $HXTNET_PKG & "/code/" & codeFolder() into tCode
+   if there is a folder tCode then
+      set the revLibraryMapping["libcurl"] to tCode & "/libcurl"
+   end if
+   load extension from file ($HXTNET_PKG & "/module.lcm") with resource path ($HXTNET_PKG & "/resources")
+   check "load extension", the result is empty, the result
+   note "info libcurl:" && hxtNetVersion()
+   put $HXTNET_ROOT & "/test/sftp" into tFiles
+
+   -- trust on first use, which is the default
+   local tOwn
+   put $HXTNET_OUT & "/sftp-known_hosts" into tOwn
+   delete file tOwn
+   check "first use: a new server is accepted", fetched("knownHostsFile", tOwn, tError), tError
+   check "first use: and recorded in the file", url ("file:" & tOwn) is not empty, the number of lines in url ("file:" & tOwn) && "lines"
+   check "first use: accepted again", fetched("knownHostsFile", tOwn, tError), tError
+   put url ("binfile:" & tFiles & "/wrong_hosts") into url ("binfile:" & tOwn)
+   check "first use: a server whose key has changed is refused", not fetched("knownHostsFile", tOwn, tError) and word 1 of tError is 60, tError
+   check "first use: the file is left as it was", url ("binfile:" & tOwn) is url ("binfile:" & tFiles & "/wrong_hosts"), empty
+   delete file tOwn
+
+   -- strict
+   check "strict: a server in the file is accepted", fetchedWith("strict", tFiles & "/known_hosts", tError), tError
+   check "strict: a server not in the file is refused", not fetchedWith("strict", tFiles & "/empty_hosts", tError) and word 1 of tError is 60, tError
+   check "strict: no file, refused", not fetchedWith("strict", tFiles & "/no_such_file", tError) and word 1 of tError is 60, tError
+   check "strict: another key in the file, refused", not fetchedWith("strict", tFiles & "/wrong_hosts", tError) and word 1 of tError is 60, tError
+   check "strict: nothing is added to the file", url ("file:" & tFiles & "/empty_hosts") is empty and there is not a file (tFiles & "/no_such_file"), empty
+
+   -- off
+   check "off: any server is accepted", fetchedWith("off", tFiles & "/wrong_hosts", tError), tError
+
+   -- a fingerprint
+   check "a wrong fingerprint is refused", not fetched("hostKeyMD5", "00000000000000000000000000000000", tError) and word 1 of tError is 60, tError
+   -- the server shows one of its keys, and which one depends on the platform
+   put fetched("hostKeyMD5", "3df07ee0b5cf6f6094667996d32e81a4", tError) into tEcdsa
+   put fetched("hostKeyMD5", "e7e445c6b8e4bbd868892786fd0158f0", tError) into tEd25519
+   check "the right fingerprint is accepted", tEcdsa or tEd25519, "ECDSA" && tEcdsa & ", Ed25519" && tEd25519
+   get fetched("hostKeyMD5", "00000000000000000000000000000000", tError)
+   check "a wrong fingerprint: the error gives the one shown", tError contains "SHA256:" and tError contains "MD5", tError
+   check "a fingerprint written with colons is accepted", fetched("hostKeyMD5", "3d:f0:7e:e0:b5:cf:6f:60:94:66:79:96:d3:2e:81:a4", tError) or fetched("hostKeyMD5", "E7:E4:45:C6:B8:E4:BB:D8:68:89:27:86:FD:01:58:F0", tError), tError
+   check "a wrong SHA-256 fingerprint is refused", not fetched("hostKeySHA256", "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", tError) and word 1 of tError is 60, tError
+   put fetched("hostKeySHA256", "SHA256:OzvpQxRUzSfV9F/ECMXbQ7B7zbK0aTngrhFCBUno65c", tError) into tEcdsa
+   put fetched("hostKeySHA256", "d7Te2DHmvBNSWJNBWik2KbDTjmWtYHe2bvXTMM9lVg4=", tError) into tEd25519
+   check "the right SHA-256 fingerprint is accepted", tEcdsa or tEd25519, "ECDSA" && tEcdsa & ", Ed25519" && tEd25519
+   check "a fingerprint leaves the known hosts file alone", there is not a file tOwn, empty
+
+   put "sftp://demo:password@test.rebex.net/" into tAnswer["url"]
+   put "off" into tAnswer["hostKeyCheck"]
+   put true into tAnswer["listNames"]
+   put hxtNetSendSync(tAnswer) into tAnswer
+   check "listing", tAnswer["body"] contains "readme.txt", tAnswer["error"]
+
+   -- through the tsNet layer, which holds to the same rule
+   start using stack ($HXTNET_ROOT & "/src/tsnet.hyperxtalkscript")
+   put tOwn into tSettings["known_hosts_file"]
+   put tsNetGetSync("sftp://demo:password@test.rebex.net/readme.txt", tHeaders, tOut, tResult, tBytes, tSettings) into tData
+   check "tsNetGetSync: a new server is accepted and recorded", tData begins with "Welcome" and tBytes > 0 and url ("file:" & tOwn) is not empty, tResult
+   put url ("binfile:" & tFiles & "/wrong_hosts") into url ("binfile:" & tOwn)
+   put tsNetGetSync("sftp://demo:password@test.rebex.net/readme.txt", tHeaders, tOut, tResult, tBytes, tSettings) into tData
+   check "tsNetGetSync: a server whose key has changed is refused", tResult begins with "tsneterr: (60)", tResult
+   put "off" into tSettings["host_key_check"]
+   put tsNetGetSync("sftp://demo:password@test.rebex.net/readme.txt", tHeaders, tOut, tResult, tBytes, tSettings) into tData
+   check "tsNetGetSync: host_key_check off accepts any server", tData begins with "Welcome", tResult
+   delete variable tSettings["host_key_check"]
+   tsNetVerifySSHHostKey false
+   put tsNetGetSync("sftp://demo:password@test.rebex.net/readme.txt", tHeaders, tOut, tResult, tBytes, tSettings) into tData
+   check "tsNetVerifySSHHostKey false accepts any server", tData begins with "Welcome", tResult
+   tsNetVerifySSHHostKey true
+   put tsNetGetSync("sftp://demo:password@test.rebex.net/readme.txt", tHeaders, tOut, tResult, tBytes, tSettings) into tData
+   check "tsNetVerifySSHHostKey true refuses again", tResult begins with "tsneterr: (60)", tResult
+   put empty into tSettings
+   put "00000000000000000000000000000000" into tSettings["ssh_host_public_key"]
+   put tsNetGetSync("sftp://demo:password@test.rebex.net/readme.txt", tHeaders, tOut, tResult, tBytes, tSettings) into tData
+   check "tsNetGetSync: a wrong ssh_host_public_key is refused", tResult begins with "tsneterr: (60)", tResult
+   delete file tOwn
+
+   -- FTPS on the same server.  This server cuts a download short at one
+   -- TLS version or the other, and which depends on the TLS library the
+   -- libcurl in use was built with, so each is tried and one must work.
+   local tWorked, tLimit
+   repeat for each item tLimit in "none,1.2,1.3"
+      put empty into tAnswer
+      put "ftps://demo:password@test.rebex.net/readme.txt" into tAnswer["url"]
+      if tLimit is "1.2" then put "1.2" into tAnswer["tlsMax"]
+      if tLimit is "1.3" then put "1.3" into tAnswer["tlsMin"]
+      put hxtNetSendSync(tAnswer) into tAnswer
+      if tAnswer["body"] begins with "Welcome" then
+         put tLimit & space after tWorked
+      else
+         note "info FTPS, TLS" && tLimit & ":" && tAnswer["error"]
+      end if
+   end repeat
+   check "FTPS download", tWorked is not empty, "worked with TLS:" && tWorked
+   put empty into tAnswer
+   put "ftp://demo:password@test.rebex.net/readme.txt" into tAnswer["url"]
+   put "all" into tAnswer["useTLS"]
+   if word 1 of tWorked is "1.2" then put "1.2" into tAnswer["tlsMax"]
+   if word 1 of tWorked is "1.3" then put "1.3" into tAnswer["tlsMin"]
+   put hxtNetSendSync(tAnswer) into tAnswer
+   check "FTP with TLS asked for", tAnswer["body"] begins with "Welcome", tAnswer["error"]
+   put empty into tAnswer
+   put "https://example.com/" into tAnswer["url"]
+   put "1.3" into tAnswer["tlsMin"]
+   put hxtNetSendSync(tAnswer) into tAnswer
+   check "tlsMin 1.3 over HTTPS", tAnswer["status"] is 200, tAnswer["error"]
+end runTest

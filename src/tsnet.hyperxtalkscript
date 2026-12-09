@@ -13,6 +13,18 @@ tsNetRetrSentHeaders, tsNetRetrError, tsNetGetStatus, tsNetCloseConn; the
 status callback; the settings array; and the settings for all transfers
 (timeouts, proxy, certificates, redirects, FTP).
 
+One thing is stricter than tsNet.  tsNet connects to any SFTP server unless
+the "ssh_host_public_key" setting gives a fingerprint.  Here, as for the Net
+library's own handlers, a server is trusted the first time it is met and its
+key recorded (in .hxtnet/known_hosts in the home folder); after that a
+server at the same address with another key is refused.  Two settings that
+are not part of tsNet change this for a transfer: "host_key_check"
+("firstUse", "strict" or "off") and "known_hosts_file".  For all transfers,
+
+   tsNetVerifySSHHostKey false
+
+connects to any server, as tsNet does.  It is not part of tsNet either.
+
 Not covered: tsNetSetDebugCallback and tsNetGenerateKey (accepted, do
 nothing), the "max_recv_speed", "max_send_speed", "proxy_http_10" and
 "trace" settings, and tsNetSSLNoRevoke.
@@ -22,7 +34,7 @@ local sConn          -- what is known of each connection, by tsNet's id
 local sByRequest     -- tsNet's id for each hxtNet request id
 local sStatusMessage, sStatusTarget
 local sTimeouts, sVerify, sRedirect, sProxy, sCABundle
-local sCreateDirs, sFTPPort, sListNames, sSuppressConnect
+local sCreateDirs, sFTPPort, sListNames, sSuppressConnect, sVerifyHostKey
 local sNames
 
 constant kTimeoutDefaults = "60,0,300000,60000,30,1000"
@@ -83,6 +95,11 @@ end tsNetCABundle
 command tsNetVerifySSLPeer pEnable
    put pEnable into sVerify
 end tsNetVerifySSLPeer
+
+-- Not part of tsNet: false has SFTP connect to any server, as tsNet does.
+command tsNetVerifySSHHostKey pEnable
+   put pEnable into sVerifyHostKey
+end tsNetVerifySSHHostKey
 
 command tsNetRedirEnable pEnable
    put pEnable into sRedirect
@@ -383,10 +400,10 @@ private function tsnName pName
             "max_file_size maxFileSize,no_reuse noReuse,no_transfer noTransfer,password password," & \
             "post_commands commandsAfter,pre_commands commands,proxy_headers proxyHeaders,referer referer," & \
             "resolve_hosts resolve,resume_from resumeFrom,save_sent_headers sentHeaders,skip_pasv_ip skipPasvIP," & \
-            "ssh_host_public_key hostKeyMD5,ssh_passphrase keyPassphrase,ssh_private_key privateKeyFile," & \
+            "ssh_host_public_key hostKeyMD5,host_key_sha256 hostKeySHA256,tls_min tlsMin,tls_max tlsMax,ssh_passphrase keyPassphrase,ssh_private_key privateKeyFile," & \
             "ssl_ciphers sslCiphers,transfer_encoding transferEncoding,trust_location_auth unrestrictedAuth," & \
             "tunnel_http_proxy proxyTunnel,use_ascii_transfer ascii,use_pret usePret,user_agent userAgent," & \
-            "username username"
+            "username username,host_key_check hostKeyCheck,known_hosts_file knownHostsFile"
          put word 2 of tPair into sNames[word 1 of tPair]
       end repeat
    end if
@@ -471,6 +488,9 @@ private command tsnBuild @xRequest, pURL, pHeaders, pSettings
       end switch
    end repeat
    if tRedirects > 0 then put tRedirects into xRequest["postRedirect"]
+   -- SFTP servers are checked as the Net library checks them (see the top
+   -- of this script) unless tsNetVerifySSHHostKey false said otherwise.
+   if sVerifyHostKey is false and xRequest["hostKeyCheck"] is empty then put "off" into xRequest["hostKeyCheck"]
 end tsnBuild
 
 -- How many bytes a request will send.
