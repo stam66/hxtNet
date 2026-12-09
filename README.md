@@ -277,7 +277,7 @@ why and `pInfo["curlCode"]` is libcurl's number for it.
 | `commands`, `commandsAfter` | commands for the server, one per line, before and after the transfer |
 | `noTransfer` | true to carry out the commands and transfer nothing |
 | `useTLS` | `all` to insist on encryption on an `ftp://` URL, or `control`, or `try` |
-| `tlsMin`, `tlsMax` | `1.2` or `1.3`: the oldest and newest TLS to use, for any encrypted connection. An FTPS server that cuts downloads short ("transfer closed with ... bytes remaining") may work at the other version |
+| `tlsMin`, `tlsMax` | `1.2` or `1.3`: the oldest and newest TLS to use, for any encrypted connection |
 | `activePort`, `ascii` | active FTP; transfer as text |
 | `privateKeyFile`, `publicKeyFile`, `keyPassphrase` | a key for SFTP |
 | `hostKeyCheck`, `knownHostsFile`, `hostKeyMD5` | which SFTP servers to trust (below) |
@@ -320,6 +320,16 @@ setting gives a fingerprint. `tsNetVerifySSHHostKey false` brings that
 back for all transfers, and the settings `host_key_check`,
 `known_hosts_file` and `host_key_sha256` do for one transfer what the
 keys above do. None of these is part of tsNet.
+
+### FTPS and TLS versions
+
+Many FTP servers send a file only over a data connection that reuses the
+TLS session of the control connection, and cut the transfer short
+otherwise ("transfer closed with ... bytes remaining to read"). The
+libcurl for Windows is built on LibreSSL, which cannot reuse a TLS 1.3
+session, so on Windows the library holds FTP and FTPS to TLS 1.2 unless
+the request sets `tlsMin` or `tlsMax` itself. TLS 1.2 is still a sound
+protocol; nothing else is affected.
 
 ## Mail
 

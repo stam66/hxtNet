@@ -1,0 +1,22 @@
+--- a/lib/vtls/openssl.c
++++ b/lib/vtls/openssl.c
+@@ -4846,6 +4846,19 @@
+       infof(data, "SSL certificate verified via Apple SecTrust.");
+       ssl_config->certverifyresult = X509_V_OK;
+       verified = TRUE;
++      /* hxtNet: before TLS 1.3 the session is put in the cache during the
++       * handshake, which is before this verification, so it is recorded as
++       * unverified and never reused.  Put it in again now that it is. */
++      if(!octx->reused_session && (SSL_version(octx->ssl) < TLS1_3_VERSION)) {
++        SSL_SESSION *verified_session = SSL_get1_session(octx->ssl);
++        if(verified_session) {
++          struct ssl_connect_data *connssl = cf->ctx;
++          Curl_ossl_add_session(cf, data, octx, peer->scache_key,
++                                verified_session, connssl->negotiated.alpn,
++                                NULL, 0, NULL);
++          SSL_SESSION_free(verified_session);
++        }
++      }
+     }
+   }
+ #endif

@@ -239,6 +239,7 @@ private variable mReadFunction as Pointer
 private variable mHostKeyFunction as Pointer
 private variable mKnownHosts as optional String
 private variable mKnownHostsFolder as String
+private variable mLibreSSL as optional Boolean
 private variable mPlainSettings as Array
 private variable mSentChunks as Array
 private variable mSyncMulti as optional Pointer
@@ -1103,6 +1104,20 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
       add 7 * 65536 to tTlsVersion
    else if tTls is "1.2" then
       add 6 * 65536 to tTlsVersion
+   end if
+   -- Many FTP servers will only send a file over a data connection that
+   -- reuses the TLS session of the control connection.  LibreSSL cannot
+   -- reuse a TLS 1.3 session, so with a libcurl built on it (the one for
+   -- Windows) FTP is held to TLS 1.2 unless the request says otherwise.
+   if tTlsVersion is 0 and (tLowerURL begins with "ftp://" or tLowerURL begins with "ftps://") then
+      if mLibreSSL is nothing then
+         variable tVersionText as String
+         MCStringCreateWithCString(curl_version(), tVersionText)
+         put tVersionText contains "LibreSSL" into mLibreSSL
+      end if
+      if mLibreSSL then
+         put 6 * 65536 into tTlsVersion
+      end if
    end if
    if tTlsVersion is not 0 then
       SetLong(tEasy, kOptSslVersion, tTlsVersion)

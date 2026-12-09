@@ -8,6 +8,11 @@ own source releases, each checked against its SHA-256:
 - libssh2 1.11.1 (SFTP and SCP)
 - nghttp2 1.71.0 (HTTP/2)
 
+curl carries one change, `tools/curl-sectrust-session.patch`: with keychain
+trust, curl 8.23.0 never reuses a TLS 1.2 session, which breaks FTPS with
+servers that require the data connection to reuse the control connection's
+session.
+
 The three libraries are linked into it, so it depends on nothing but macOS
 itself: 12.0 or later, Apple Silicon. It is signed ad hoc; an app that
 carries it signs it again with the app's own identity.

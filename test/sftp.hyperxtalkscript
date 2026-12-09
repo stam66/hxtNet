@@ -146,28 +146,27 @@ command runTest
    check "tsNetGetSync: a wrong ssh_host_public_key is refused", tResult begins with "tsneterr: (60)", tResult
    delete file tOwn
 
-   -- FTPS on the same server.  This server cuts a download short at one
-   -- TLS version or the other, and which depends on the TLS library the
-   -- libcurl in use was built with, so each is tried and one must work.
-   local tWorked, tLimit
-   repeat for each item tLimit in "none,1.2,1.3"
+   -- FTPS on the same server, which sends a file only over a data
+   -- connection that reuses the control connection's TLS session.
+   put hxtNetRequestSync("GET", "ftps://demo:password@test.rebex.net/readme.txt", empty, empty) into tAnswer
+   check "FTPS download", tAnswer["body"] begins with "Welcome", tAnswer["error"]
+   local tLimit
+   repeat for each item tLimit in "1.2,1.3"
       put empty into tAnswer
       put "ftps://demo:password@test.rebex.net/readme.txt" into tAnswer["url"]
       if tLimit is "1.2" then put "1.2" into tAnswer["tlsMax"]
       if tLimit is "1.3" then put "1.3" into tAnswer["tlsMin"]
       put hxtNetSendSync(tAnswer) into tAnswer
-      if tAnswer["body"] begins with "Welcome" then
-         put tLimit & space after tWorked
+      if tLimit is "1.3" and hxtNetVersion() contains "LibreSSL" then
+         -- LibreSSL cannot reuse a TLS 1.3 session
+         note "info FTPS at TLS 1.3 with LibreSSL:" && tAnswer["error"]
       else
-         note "info FTPS, TLS" && tLimit & ":" && tAnswer["error"]
+         check "FTPS download at TLS" && tLimit, tAnswer["body"] begins with "Welcome", tAnswer["error"]
       end if
    end repeat
-   check "FTPS download", tWorked is not empty, "worked with TLS:" && tWorked
    put empty into tAnswer
    put "ftp://demo:password@test.rebex.net/readme.txt" into tAnswer["url"]
    put "all" into tAnswer["useTLS"]
-   if word 1 of tWorked is "1.2" then put "1.2" into tAnswer["tlsMax"]
-   if word 1 of tWorked is "1.3" then put "1.3" into tAnswer["tlsMin"]
    put hxtNetSendSync(tAnswer) into tAnswer
    check "FTP with TLS asked for", tAnswer["body"] begins with "Welcome", tAnswer["error"]
    put empty into tAnswer

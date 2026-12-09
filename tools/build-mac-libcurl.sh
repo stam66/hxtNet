@@ -84,6 +84,10 @@ fi
 
 unpack curl-8.23.0 curl-8.23.0.tar.xz
 cd "$WORK/curl-8.23.0"
+# With keychain trust, curl 8.23.0 never reuses a TLS 1.2 session, and an
+# FTPS server that wants the data connection to reuse the control
+# connection's session then cuts every transfer short.
+patch -p1 -s < "$ROOT/tools/curl-sectrust-session.patch"
 # Certificates are checked against the Mac's own trust settings (the
 # keychain), so no list of authorities is built in.
 ./configure --host=aarch64-apple-darwin --prefix="$WORK/curl-install" \
