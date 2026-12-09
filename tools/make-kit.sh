@@ -35,6 +35,9 @@ libcurl4 on Debian and Ubuntu, curl on Arch).
 The .lce is the same library as an installable extension, for the
 Extension Manager.
 
+Install the .lce with the Extension Manager to have the library's handlers
+in the Dictionary.
+
 tsnet.hyperxtalkscript has tsNet's handlers (tsNetGet, tsNetPostSync and
 the rest), carried out by this library.  With the library loaded:
    start using stack "<this folder>/tsnet.hyperxtalkscript"

@@ -108,8 +108,12 @@ The starting handlers return the connection id.
 Download `com.hyperxtalk.library.net.lce` from the
 [latest release](https://github.com/stam66/hxtNet/releases/latest) and
 install it in HyperXTalk as an extension. The same file serves every
-platform. For scripts written for tsNet, take `tsnet.hyperxtalkscript`
-from the same release.
+platform, and its handlers are then in the Dictionary.
+
+`tsnet.hyperxtalkscript`, in the same release, is for moving an existing
+LiveCode project across without rewriting its tsNet calls: `start using`
+it. It is a compatibility layer only; new code should call the `hxtNet`
+handlers.
 
 - **Linux** uses the system's libcurl, `libcurl.so.4`. A system that has
   only the GnuTLS build (`libcurl-gnutls.so.4`) needs the `libcurl4`

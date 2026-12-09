@@ -1,0 +1,22 @@
+script "hxtNetMakeDocs"
+-- Writes the api.lcdoc of a library from the doc comments in its source,
+-- with the IDE's own docs parser.  Run by build.sh in a headless engine:
+--   HXTNET_DOCS_PARSER   revdocsparser.livecodescript
+--   HXTNET_DOCS_SOURCE   the .lcb or script file
+--   HXTNET_DOCS_OUT      the api.lcdoc to write
+
+on startup
+   local tText, tDocs
+   try
+      start using stack $HXTNET_DOCS_PARSER
+      put textDecode(url ("binfile:" & $HXTNET_DOCS_SOURCE), "utf-8") into tText
+      put revDocsGenerateDocsFileFromText(tText, $HXTNET_DOCS_SOURCE) into tDocs
+      if tDocs is not empty then
+         put textEncode(tDocs, "utf-8") into url ("binfile:" & $HXTNET_DOCS_OUT)
+      end if
+   catch tError
+      write "make-docs:" && tError & return to stderr
+      quit 1
+   end try
+   quit
+end startup

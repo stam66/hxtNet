@@ -133,8 +133,12 @@ jobs:
       - name: Build the extension
         run: |
           set -e
+          parser=$(find "$HXT_APP" -name revdocsparser.livecodescript | head -1)
+          test -f "$parser"
           HXT_LCC="$HXT_APP/Contents/Tools/Toolchain/lc-compile" \
-          HXT_LCI="$HXT_APP/Contents/Tools/Toolchain/modules/lci" ./build.sh
+          HXT_LCI="$HXT_APP/Contents/Tools/Toolchain/modules/lci" \
+          HXT_ENGINE="$HXT_APP/Contents/MacOS/HyperXTalk" HXT_DOCS_PARSER="$parser" ./build.sh
+          unzip -l "build/$KIND.lce" | grep -q api.lcdoc
           grep -o '<version>[^<]*</version>' "build/$KIND/manifest.xml"
           unzip -l "build/$KIND.lce"
           ./tools/make-kit.sh > /dev/null
