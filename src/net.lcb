@@ -40,7 +40,7 @@ use com.livecode.math
 
 metadata title is "Net"
 metadata author is "Stam Kapetanakis"
-metadata version is "0.3.1"
+metadata version is "0.3.2"
 
 --------------------------------------------------------------------------------
 -- libcurl.  The engine loads "libcurl" from the extension's code folder
