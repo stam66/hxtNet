@@ -33,7 +33,7 @@ functions of the engine itself, nothing from a C runtime.
 
 | Platform | libcurl comes from | State |
 |---|---|---|
-| macOS (arm64) | a `libcurl.dylib` in the extension (curl 8.23.0, built by `tools/build-mac-libcurl.sh`) | all checks pass |
+| macOS (arm64) | a `libcurl.dylib` in the extension (curl 8.23.0, built for it from source) | all checks pass |
 | Linux (x86_64) | the system's `libcurl.so.4`, through a stub in the extension | all checks pass in a Docker container |
 | Linux (arm64) | the same, with an ARM stub | all checks pass (Ubuntu 26.04 VM, engine built from upstream PR 619) |
 | Windows (x86_64) | a `libcurl.dll` in the extension (curl 8.23.0, the curl project's own build) | all checks pass (Windows 11, Debug engine); HTTPS works from the test stack |
@@ -102,35 +102,16 @@ The starting handlers return the connection id.
   wait their turn.
 - Compressed responses (gzip, deflate) are decoded.
 
-## Building and testing
+## Installing
 
-```
-HXT=/path/to/HyperXTalk ./build.sh
-./test/run.sh
-```
+Download `com.hyperxtalk.library.net.lce` from the
+[latest release](https://github.com/stam66/hxtNet/releases/latest) and
+install it in HyperXTalk as an extension. The same file serves every
+platform. For scripts written for tsNet, take `tsnet.hyperxtalkscript`
+from the same release.
 
-`build.sh` compiles `src/net.lcb` with that checkout's `lc-compile` into
-`build/com.hyperxtalk.library.net` and a `.lce`. `test/run.sh` starts local
-HTTP, FTP and mail servers (`test/server.py`, needs python3) and runs about
-135 checks in a headless engine. `./test/run.sh tsnet` runs the 72 checks of
-the tsNet layer, and `./test/run.sh sftp` runs about 30 checks of SFTP and
-FTPS against a public test server, which needs the internet.
-
-On Windows, with the built `build` folder copied over and python installed:
-
-```
-powershell -ExecutionPolicy Bypass -File test\run.ps1 -Engine "C:\path\to\HyperXTalk.exe"
-powershell -ExecutionPolicy Bypass -File test\run.ps1 -Engine "C:\path\to\HyperXTalk.exe" -Script tsnet
-powershell -ExecutionPolicy Bypass -File test\run.ps1 -Engine "C:\path\to\HyperXTalk.exe" -Script sftp
-```
-
-To run the checks on Linux from a Mac (needs Docker and the `hxtweb-engine`
-image, which holds the Linux engine):
-
-```
-docker build --platform linux/amd64 -t hxtnet-test -f test/Dockerfile.linux test
-docker run --rm --platform linux/amd64 -v "$PWD":/work -e HXT_ENGINE=/opt/hxt/engine -e LANG=C.UTF-8 -e LC_ALL=C.UTF-8 --entrypoint bash hxtnet-test -c 'cd /work && ./test/run.sh'
-```
+To build the library from source, run its tests or rebuild the libcurl it
+carries, see [BUILD.md](BUILD.md).
 
 ## Trying it by hand
 
@@ -141,19 +122,10 @@ at once) and says PASS or FAIL, so one click tells whether the library
 works on a machine. It needs the internet.
 
 The stack loads the library from `../build`, or from a folder
-`com.hyperxtalk.library.net` beside it. To take it to another machine:
-
-```
-./build.sh && ./tools/make-kit.sh
-```
-
-makes `build/hxtNet-test-kit` (and a `.zip`): the stack, the built library
-and a README. Copy the folder to a Mac, Windows or Linux machine and open
-the stack in HyperXTalk.
-
-The stack is built from `demo/hxtNetTest-stackscript.txt` by
-`./test/run.sh build_demo`; `./test/run.sh demo` opens it off screen and
-presses its buttons.
+`com.hyperxtalk.library.net` beside it. Each release has it ready to use
+as `hxtNet-test-kit.zip`: the stack, the built library and a README.
+Unzip it on a Mac, Windows or Linux machine and open the stack in
+HyperXTalk.
 
 ## How it is packaged
 
@@ -173,7 +145,7 @@ system where there is none.
 
 - **macOS:** `third_party/mac-arm64/libcurl.dylib` is curl 8.23.0 with
   OpenSSL, libssh2 and nghttp2 linked into it, built from their source
-  releases by `tools/build-mac-libcurl.sh` for macOS 12 and Apple Silicon.
+  releases for macOS 12 and Apple Silicon.
   It depends only on macOS itself and checks certificates against the
   Mac's own trust settings. curl carries one fix of ours, for FTPS (see
   "FTPS and TLS versions"). Without the file the system's libcurl is used,
@@ -183,7 +155,7 @@ system where there is none.
 - **Linux:** systems have libcurl as `libcurl.so.4`, a name the engine does
   not look for. `code/x86_64-linux/libcurl.so` (and `code/arm64-linux`) is a small library with no
   code in it, only a dependency on `libcurl.so.4`, so loading it brings in
-  the system's libcurl. `tools/build-linux-stub.sh` builds it. A system
+  the system's libcurl. A system
   that has only the GnuTLS build (`libcurl-gnutls.so.4`) needs the
   `libcurl4` package.
 - **Windows:** has `curl.exe` but no `libcurl.dll`, so one is shipped:
