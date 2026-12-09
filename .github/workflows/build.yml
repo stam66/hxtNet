@@ -1,0 +1,278 @@
+# Builds everything the extension carries from source on GitHub's machines,
+# so that no file in a release was built by hand:
+#   - the libcurl for macOS, by tools/build-mac-libcurl.sh (source releases
+#     of curl, OpenSSL, libssh2 and nghttp2, each checked against its SHA-256)
+#   - the two Linux stubs, with the runner's own gcc
+#   - the module, with the lc-compile of the released HyperXTalk
+# The libcurl for Windows is the curl project's own build; it is checked
+# against the download it is said to come from.  The tests are then run in
+# the released HyperXTalk engine on macOS, Linux and Windows, and a tag like
+# v0.3.5 drafts a release with the .lce, the test kit and the tsNet script.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HXT_VERSION: 0.9.15
+  HXT_RELEASES: https://github.com/emily-elizabeth/HyperXTalk/releases/download
+  KIND: com.hyperxtalk.library.net
+
+jobs:
+  linux-stub:
+    name: Linux stub (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Build the stub
+        # a shared library with no code, only a dependency on libcurl.so.4
+        # (see tools/build-linux-stub.sh, which does the same in Docker)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc libc6-dev libcurl4t64 binutils
+          echo "" > stub.c
+          gcc -shared -fPIC -o libcurl.so stub.c -Wl,--no-as-needed -l:libcurl.so.4 -Wl,-soname,hxtnet-libcurl-stub.so
+          readelf -d libcurl.so | grep -E "NEEDED|SONAME"
+          readelf -h libcurl.so | grep Machine
+          sha256sum libcurl.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stub-linux-${{ matrix.arch }}
+          path: libcurl.so
+          if-no-files-found: error
+
+  windows-libcurl:
+    name: Windows libcurl is the curl project's
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare with the official download
+        # third_party/win-x64/README.md names the download and its SHA-256
+        run: |
+          set -e
+          url=$(grep -o 'https://curl.se/windows/[^ ]*\.zip' third_party/win-x64/README.md)
+          sum=$(grep -o 'sha256 of the zip: [0-9a-f]*' third_party/win-x64/README.md | awk '{print $NF}')
+          echo "$url"
+          if ! curl -fsSL --retry 3 -o curl.zip "$url"; then
+            echo "::warning::the official Windows build could not be downloaded, so the DLL was not compared"
+            exit 0
+          fi
+          echo "$sum  curl.zip" | sha256sum -c -
+          unzip -q -j curl.zip '*/bin/libcurl-x64.dll' -d official
+          sha256sum official/libcurl-x64.dll third_party/win-x64/libcurl.dll
+          cmp official/libcurl-x64.dll third_party/win-x64/libcurl.dll
+          echo "the DLL in the repository is the one in the official download"
+
+  build:
+    name: Build and test (macOS)
+    needs: linux-stub
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache the source archives
+        # only the downloads; each is checked against its SHA-256 on every run
+        uses: actions/cache@v4
+        with:
+          path: build/mac-libcurl/src
+          key: mac-libcurl-src-${{ hashFiles('tools/build-mac-libcurl.sh') }}
+      - name: Build the libcurl for macOS
+        run: |
+          set -e
+          rm -f third_party/mac-arm64/libcurl.dylib
+          ./tools/build-mac-libcurl.sh
+          ls -la third_party/mac-arm64/libcurl.dylib
+          shasum -a 256 third_party/mac-arm64/libcurl.dylib
+          otool -L third_party/mac-arm64/libcurl.dylib
+          lipo -archs third_party/mac-arm64/libcurl.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcurl-mac-arm64
+          path: third_party/mac-arm64/libcurl.dylib
+          if-no-files-found: error
+      - name: Take the Linux stubs built here
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stub-linux-*
+          path: stubs
+      - name: Put the stubs in place
+        run: |
+          set -e
+          cp -f stubs/stub-linux-x64/libcurl.so third_party/linux-x64/libcurl.so
+          cp -f stubs/stub-linux-arm64/libcurl.so third_party/linux-arm64/libcurl.so
+          file third_party/linux-*/libcurl.so
+      - name: Cache the HyperXTalk disk image
+        id: dmg
+        uses: actions/cache@v4
+        with:
+          path: HyperXTalk.dmg
+          key: hxt-mac-dmg-${{ env.HXT_VERSION }}
+      - name: Download HyperXTalk
+        if: steps.dmg.outputs.cache-hit != 'true'
+        run: curl -fL --retry 3 -o HyperXTalk.dmg "$HXT_RELEASES/$HXT_VERSION/HyperXTalk.dmg"
+      - name: Open the disk image
+        run: |
+          set -e
+          yes | PAGER=cat hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/hxt" HyperXTalk.dmg > /dev/null
+          app=$(find "$RUNNER_TEMP/hxt" -maxdepth 2 -name 'HyperXTalk*.app' | head -1)
+          test -d "$app"
+          echo "HXT_APP=$app" >> "$GITHUB_ENV"
+          ls "$app/Contents/Tools/Toolchain"
+      - name: Build the extension
+        run: |
+          set -e
+          HXT_LCC="$HXT_APP/Contents/Tools/Toolchain/lc-compile" \
+          HXT_LCI="$HXT_APP/Contents/Tools/Toolchain/modules/lci" ./build.sh
+          grep -o '<version>[^<]*</version>' "build/$KIND/manifest.xml"
+          unzip -l "build/$KIND.lce"
+          ./tools/make-kit.sh > /dev/null
+          ls -la build/*.lce build/*.zip
+      - name: Library checks
+        run: HXT_ENGINE="$HXT_APP/Contents/MacOS/HyperXTalk" ./test/run.sh
+      - name: tsNet layer checks
+        run: HXT_ENGINE="$HXT_APP/Contents/MacOS/HyperXTalk" ./test/run.sh tsnet
+      - name: SFTP and FTPS against a public server
+        # depends on a server that is not ours, so it does not stop a build
+        continue-on-error: true
+        run: HXT_ENGINE="$HXT_APP/Contents/MacOS/HyperXTalk" ./test/run.sh sftp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: build/${{ env.KIND }}/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: |
+            build/${{ env.KIND }}.lce
+            build/hxtNet-test-kit.zip
+          if-no-files-found: error
+
+  test-linux:
+    name: Test (Linux)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: build/${{ env.KIND }}
+      - name: Cache the HyperXTalk AppImage
+        id: appimage
+        uses: actions/cache@v4
+        with:
+          path: HyperXTalk.AppImage
+          key: hxt-linux-appimage-${{ env.HXT_VERSION }}
+      - name: Download HyperXTalk
+        if: steps.appimage.outputs.cache-hit != 'true'
+        run: curl -fL --retry 3 -o HyperXTalk.AppImage "$HXT_RELEASES/$HXT_VERSION/HyperXTalk-$HXT_VERSION-x86_64.AppImage"
+      - name: Unpack the engine
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4t64 xvfb fonts-dejavu-core
+          chmod +x HyperXTalk.AppImage
+          ./HyperXTalk.AppImage --appimage-extract > /dev/null
+          root=$PWD/squashfs-root/usr
+          # the engine with the libraries the AppImage brings for it
+          printf '#!/bin/sh\nLD_LIBRARY_PATH=%s/lib:%s/bin exec %s/bin/HyperXTalk "$@"\n' "$root" "$root" "$root" > hxt-engine
+          chmod +x hxt-engine
+          echo "HXT_ENGINE=$PWD/hxt-engine" >> "$GITHUB_ENV"
+      - name: Library checks
+        run: LANG=C.UTF-8 LC_ALL=C.UTF-8 xvfb-run -a ./test/run.sh
+      - name: tsNet layer checks
+        run: LANG=C.UTF-8 LC_ALL=C.UTF-8 xvfb-run -a ./test/run.sh tsnet
+      - name: SFTP and FTPS against a public server
+        continue-on-error: true
+        run: LANG=C.UTF-8 LC_ALL=C.UTF-8 xvfb-run -a ./test/run.sh sftp
+
+  test-windows:
+    name: Test (Windows)
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      HXT_DIR: C:\HXT
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: build/${{ env.KIND }}
+      - name: Cache the HyperXTalk installer
+        id: installer
+        uses: actions/cache@v4
+        with:
+          path: hxt-setup.exe
+          key: hxt-win64-setup-${{ env.HXT_VERSION }}
+      - name: Download HyperXTalk
+        if: steps.installer.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: curl.exe -fL --retry 3 -o hxt-setup.exe "$env:HXT_RELEASES/$env:HXT_VERSION/HyperXTalk-$env:HXT_VERSION-win64-setup.exe"
+      - name: Install HyperXTalk silently
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\hxt-setup.exe -PassThru -ArgumentList `
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$env:HXT_DIR", "/LOG=$PWD\hxt-install.log"
+          $null = $p.Handle
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); throw 'installer timed out' }
+          if ($p.ExitCode -ne 0) { Get-Content hxt-install.log -Tail 40; throw 'installer failed' }
+      - name: Library checks
+        shell: pwsh
+        run: |
+          $o = & test\run.ps1 -Engine "$env:HXT_DIR\HyperXTalk.exe"
+          $o
+          if (-not ($o -match '^RESULT: 0 failed')) { exit 1 }
+      - name: tsNet layer checks
+        shell: pwsh
+        run: |
+          $o = & test\run.ps1 -Engine "$env:HXT_DIR\HyperXTalk.exe" -Script tsnet
+          $o
+          if (-not ($o -match '^RESULT: 0 failed')) { exit 1 }
+      - name: SFTP and FTPS against a public server
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $o = & test\run.ps1 -Engine "$env:HXT_DIR\HyperXTalk.exe" -Script sftp
+          $o
+          if (-not ($o -match '^RESULT: 0 failed')) { exit 1 }
+
+  release:
+    name: Draft a release
+    # A tag like v0.3.5 drafts a release with the files built above, once
+    # the tests have passed on every platform.  It is a draft so that its
+    # notes can be written before it is published.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, test-linux, test-windows, windows-libcurl]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cp src/tsnet.hyperxtalkscript release/
+          ls -la release
+          gh release create "$GITHUB_REF_NAME" release/* --draft \
+            --title "${GITHUB_REF_NAME#v}" --generate-notes
