@@ -56,8 +56,8 @@ The protocols depend on the libcurl in use:
   to TLS 1.2: see "FTPS and TLS versions" below.
 
 SFTP and FTPS have been tried against one public test server, on all
-three platforms. Tested headless, and from the test stack in the IDE; not
-yet in a standalone.
+three platforms. Tested headless, from the test stack in the IDE, and in
+a Mac standalone.
 
 ## Handlers
 
@@ -113,8 +113,13 @@ from the same release.
 - **Linux** uses the system's libcurl, `libcurl.so.4`. A system that has
   only the GnuTLS build (`libcurl-gnutls.so.4`) needs the `libcurl4`
   package.
-- **macOS and Windows** use a libcurl inside the extension. A Mac app that
-  carries it must sign it with the app's own identity.
+- **macOS and Windows** use a libcurl inside the extension.
+- **A Mac standalone** carries the libcurl in `Contents/MacOS/Externals`.
+  Built with no certificate it works as it is. Signed with the hardened
+  runtime, the libcurl must be signed with the same certificate as the app,
+  and the app needs the `com.apple.security.cs.allow-jit` entitlement;
+  setting the certificate in Standalone Settings does both. Without the
+  entitlement the app stops at its first request.
 
 To build the library from source or run its tests, and for how it works
 and how it is packaged, see [BUILD.md](BUILD.md).
@@ -323,9 +328,11 @@ and a script written for tsNet runs as it is:
 
 Not yet tried:
 
-- A standalone, on each platform. On macOS that means a signed, notarised
-  app, which must sign the libcurl it carries; on Windows, confirming the
+- A standalone on Windows and Linux; on Windows, to confirm the
   certificate list goes with it.
+- A notarised Mac app. A Mac standalone works as built, and signed with
+  the hardened runtime (see "Installing"), but notarising needs a
+  Developer ID certificate and has not been tried.
 - Windows on a network with its own root certificate in the Windows store.
 - SFTP with key files (`privateKeyFile` and the rest), and SCP; SFTP has
   only been tried with a password, against one public test server.
