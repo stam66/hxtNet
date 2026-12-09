@@ -55,9 +55,10 @@ The protocols depend on the libcurl in use:
 - **FTPS** works with nothing set on every platform; on Windows it is held
   to TLS 1.2: see "FTPS and TLS versions" below.
 
-SFTP and FTPS have been tried against one public test server, on all
+SFTP and FTPS have been tried against one public test server, and SFTP
+with key files and SCP against a test server of the library's own, on all
 three platforms. Tested headless, from the test stack in the IDE, and in
-a Mac standalone.
+a standalone on macOS (also signed and notarised), Windows and Linux.
 
 ## Handlers
 
@@ -119,7 +120,12 @@ from the same release.
   runtime, the libcurl must be signed with the same certificate as the app,
   and the app needs the `com.apple.security.cs.allow-jit` entitlement;
   setting the certificate in Standalone Settings does both. Without the
-  entitlement the app stops at its first request.
+  entitlement the app stops at its first request. Signed that way with a
+  Developer ID certificate, the app passes Apple's notarisation and runs.
+
+- **A Windows or Linux standalone** needs nothing done: the builder puts
+  the libcurl (on Linux, the small file that finds the system's) in
+  `Externals`, and on Windows the certificate list goes with it.
 
 To build the library from source or run its tests, and for how it works
 and how it is packaged, see [BUILD.md](BUILD.md).
@@ -182,8 +188,10 @@ the transfer fails part way, or is cancelled, the part file is removed.
 
 ## FTP, FTPS and SFTP
 
-The same handlers take a URL starting `ftp://`, `ftps://` or `sftp://`,
-with the name and password in the URL or as `username` and `password`.
+The same handlers take a URL starting `ftp://`, `ftps://`, `sftp://` or
+`scp://`, with the name and password in the URL or as `username` and
+`password`. SCP downloads and uploads a file; it has no listings and no
+commands.
 
     -- download
     get hxtNetGet("ftp://user:pass@ftp.example.com/folder/file.dat", empty, "gotFile")
@@ -212,8 +220,8 @@ why and `pInfo["curlCode"]` is libcurl's number for it.
 | `useTLS` | `all` to insist on encryption on an `ftp://` URL, or `control`, or `try` |
 | `tlsMin`, `tlsMax` | `1.2` or `1.3`: the oldest and newest TLS to use, for any encrypted connection |
 | `activePort`, `ascii` | active FTP; transfer as text |
-| `privateKeyFile`, `publicKeyFile`, `keyPassphrase` | a key for SFTP |
-| `hostKeyCheck`, `knownHostsFile`, `hostKeySHA256`, `hostKeyMD5` | which SFTP servers to trust (below) |
+| `privateKeyFile`, `publicKeyFile`, `keyPassphrase` | a key to log in with over SFTP or SCP, in place of a password: the path of the private key file (Ed25519, RSA or ECDSA), and its passphrase if it has one; the public key file is not needed |
+| `hostKeyCheck`, `knownHostsFile`, `hostKeySHA256`, `hostKeyMD5` | which SFTP and SCP servers to trust (below) |
 
 A connection to an FTP server is kept and used again, and the server
 remembers the folder it was left in, so give full paths in `commands`.
@@ -328,14 +336,7 @@ and a script written for tsNet runs as it is:
 
 Not yet tried:
 
-- A standalone on Windows and Linux; on Windows, to confirm the
-  certificate list goes with it.
-- A notarised Mac app. A Mac standalone works as built, and signed with
-  the hardened runtime (see "Installing"), but notarising needs a
-  Developer ID certificate and has not been tried.
 - Windows on a network with its own root certificate in the Windows store.
-- SFTP with key files (`privateKeyFile` and the rest), and SCP; SFTP has
-  only been tried with a password, against one public test server.
 
 Not yet built:
 

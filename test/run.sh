@@ -4,6 +4,7 @@
 #   ./build.sh && ./test/run.sh
 #   ./test/run.sh tsnet        the checks of the tsNet layer (src/tsnet.hyperxtalkscript)
 #   ./test/run.sh sftp         SFTP and FTPS against a public test server (needs the internet)
+#   ./test/run.sh sshkeys      SFTP with key files, and SCP, against the server of test/sshd/run.sh
 #   ./test/run.sh build_demo   rebuild demo/hxtNetTest.hyperxtalk from its script file
 #   ./test/run.sh demo         open that stack off screen, press its buttons, snapshot it
 #                              (build/test/demo.log, demo.png; needs the internet)
@@ -20,6 +21,7 @@ if [ "$1" = build_demo ]; then SCRIPT=build_demo; LOG=build_demo; rm -f demo/hxt
 if [ "$1" = demo ]; then SCRIPT=demo_check; LOG=demo; fi
 if [ "$1" = tsnet ]; then SCRIPT=tsnet; LOG=tsnet; fi
 if [ "$1" = sftp ]; then SCRIPT=sftp; LOG=sftp; fi
+if [ "$1" = sshkeys ]; then SCRIPT=sshkeys; LOG=sshkeys; fi
 mkdir -p build/test
 rm -f "build/test/$LOG.log" build/test/port
 

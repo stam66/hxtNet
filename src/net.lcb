@@ -40,7 +40,7 @@ use com.livecode.math
 
 metadata title is "Net"
 metadata author is "Stam Kapetanakis"
-metadata version is "0.3.3"
+metadata version is "0.3.4"
 
 --------------------------------------------------------------------------------
 -- libcurl.  The engine loads "libcurl" from the extension's code folder
@@ -948,6 +948,12 @@ private unsafe handler MakeTransfer(in pMethod as String, in pURL as String, in 
    if tText is not "" then
       SetString(tEasy, kOptUsername, tText)
       SetString(tEasy, kOptPassword, SettingText(pSettings, "password", ""))
+   else
+      -- a password for a name that is in the URL
+      put SettingText(pSettings, "password", "") into tText
+      if tText is not "" then
+         SetString(tEasy, kOptPassword, tText)
+      end if
    end if
 
    -- Where the response body is to go, and what to tell the caller.
@@ -1496,7 +1502,7 @@ last reply code and pHeaders its replies.
   URL, STARTTLS on smtp://), "control", or "try"
 - "activePort": for active FTP, the address or "-"
 - "ascii": true to transfer as text
-- "privateKeyFile", "publicKeyFile", "keyPassphrase": a key for SFTP
+- "privateKeyFile", "publicKeyFile", "keyPassphrase": a key for SFTP or SCP
 
 An SFTP server is trusted the first time it is met, and its key is
 recorded in the known hosts file.  From then on a server at that address

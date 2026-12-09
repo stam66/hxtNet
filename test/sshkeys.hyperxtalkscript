@@ -1,0 +1,179 @@
+script "hxtNetSSHKeysTest"
+-- Checks SFTP with key files, and SCP, against the throwaway SSH server of
+-- test/sshd (start it with test/sshd/run.sh, which also makes the keys).
+-- Run with test/run.sh sshkeys.  HXTNET_SSH is the server (default
+-- 127.0.0.1:2222) and HXTNET_SSHKEYS the folder of keys (default
+-- build/test/sshkeys).
+
+local sLog, sFailures
+
+on startup
+   put $HXTNET_OUT & "/sshkeys.log" into sLog
+   put empty into url ("file:" & sLog)
+   put 0 into sFailures
+   try
+      runTest
+   catch tError
+      note "ERROR" && tError
+      add 1 to sFailures
+   end try
+   note "RESULT:" && sFailures && "failed"
+   note "END"
+   if sFailures > 0 then
+      quit 1
+   end if
+   quit
+end startup
+
+command note pText
+   open file sLog for append
+   write pText & return to file sLog
+   close file sLog
+end note
+
+command check pWhat, pPassed, pDetail
+   if pPassed is true then
+      note "ok  " && pWhat & ":" && pDetail
+   else
+      note "FAIL" && pWhat & ":" && pDetail
+      add 1 to sFailures
+   end if
+end check
+
+function codeFolder
+   if the platform is "MacOS" then return the processor & "-mac"
+   if the platform is "Win32" then return the processor & "-win32"
+   return the processor & "-" & toLower(the platform)
+end codeFolder
+
+local sServer, sKeys, sHosts
+
+-- A request for a path on the server as user "tester", with no password.
+function sshRequest pScheme, pPath
+   local tRequest
+   put pScheme & "://tester@" & sServer & pPath into tRequest["url"]
+   put sHosts into tRequest["knownHostsFile"]
+   put true into tRequest["noReuse"]
+   return tRequest
+end sshRequest
+
+-- Whether the test file can be fetched over a scheme with a key.
+function fetched pScheme, pKey, pPublic, pPassphrase, @rError
+   local tRequest, tAnswer
+   put sshRequest(pScheme, "/home/tester/files/hello.txt") into tRequest
+   if pKey is not empty then put sKeys & "/" & pKey into tRequest["privateKeyFile"]
+   if pPublic then put sKeys & "/" & pKey & ".pub" into tRequest["publicKeyFile"]
+   if pPassphrase is not empty then put pPassphrase into tRequest["keyPassphrase"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   put tAnswer["curlCode"] && tAnswer["error"] into rError
+   return tAnswer["error"] is empty and tAnswer["body"] is "ssh file contents"
+end fetched
+
+command runTest
+   local tCode, tError, tRequest, tAnswer, tKey, tScheme, tData, tI
+
+   put $HXTNET_PKG & "/code/" & codeFolder() into tCode
+   if there is a folder tCode then
+      set the revLibraryMapping["libcurl"] to tCode & "/libcurl"
+   end if
+   load extension from file ($HXTNET_PKG & "/module.lcm") with resource path ($HXTNET_PKG & "/resources")
+   check "load extension", the result is empty, the result
+   note "info libcurl:" && hxtNetVersion()
+   put $HXTNET_SSH into sServer
+   if sServer is empty then put "127.0.0.1:2222" into sServer
+   put $HXTNET_SSHKEYS into sKeys
+   if sKeys is empty then put $HXTNET_OUT & "/sshkeys" into sKeys
+   put $HXTNET_OUT & "/sshkeys-known_hosts" into sHosts
+   delete file sHosts
+
+   -- the password, to show the server is there
+   put sshRequest("sftp", "/home/tester/files/hello.txt") into tRequest
+   put "hxtnet-test" into tRequest["password"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SFTP with the password", tAnswer["body"] is "ssh file contents", tAnswer["curlCode"] && tAnswer["error"]
+   if tAnswer["body"] is not "ssh file contents" then
+      note "info the SSH test server is not reachable at" && sServer & ": start it with test/sshd/run.sh"
+      exit runTest
+   end if
+
+   -- key files, by kind, over SFTP and SCP
+   repeat for each item tScheme in "sftp,scp"
+      repeat for each item tKey in "ed25519,rsa,ecdsa"
+         check toUpper(tScheme) && "with a" && tKey && "key", fetched(tScheme, tKey, false, empty, tError), tError
+      end repeat
+      check toUpper(tScheme) && "with a key and its public key file", fetched(tScheme, "ed25519", true, empty, tError), tError
+      check toUpper(tScheme) && "with a locked ed25519 key", fetched(tScheme, "ed25519-locked", false, "key words", tError), tError
+      check toUpper(tScheme) && "with a locked RSA key in PEM form", fetched(tScheme, "rsa-pem-locked", false, "key words", tError), tError
+      check toUpper(tScheme) && "locked key, wrong passphrase, is refused", not fetched(tScheme, "ed25519-locked", false, "wrong words", tError) and word 1 of tError is 67, tError
+      check toUpper(tScheme) && "locked key, no passphrase, is refused", not fetched(tScheme, "ed25519-locked", false, empty, tError) and word 1 of tError is 67, tError
+      check toUpper(tScheme) && "a key the server does not know is refused", not fetched(tScheme, "other/stranger", false, empty, tError) and word 1 of tError is 67, tError
+      check toUpper(tScheme) && "a key file that is missing is refused", not fetched(tScheme, "nosuchkey", false, empty, tError) and word 1 of tError is 67, tError
+   end repeat
+   check "no key and no password is refused", not fetched("sftp", empty, false, empty, tError) and word 1 of tError is 67, tError
+
+   -- uploads with a key
+   repeat with tI = 1 to 3000
+      put numToByte(tI mod 256) after tData
+   end repeat
+   put sshRequest("sftp", "/home/tester/files/new/deeper/up.bin") into tRequest
+   put sKeys & "/ed25519" into tRequest["privateKeyFile"]
+   put tData into tRequest["body"]
+   put true into tRequest["createDirs"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SFTP upload with a key", tAnswer["error"] is empty, tAnswer["curlCode"] && tAnswer["error"]
+   put sshRequest("scp", "/home/tester/files/new/deeper/up.bin") into tRequest
+   put sKeys & "/ed25519" into tRequest["privateKeyFile"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SCP download of what was uploaded", tAnswer["body"] is tData, tAnswer["curlCode"] && tAnswer["error"] && the number of bytes in tAnswer["body"]
+
+   put sshRequest("scp", "/home/tester/files/scp-up.bin") into tRequest
+   put sKeys & "/rsa" into tRequest["privateKeyFile"]
+   put tData into tRequest["body"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SCP upload with a key", tAnswer["error"] is empty, tAnswer["curlCode"] && tAnswer["error"]
+   put $HXTNET_OUT & "/scp-up.bin" into tRequest["uploadFile"]
+   put tData & tData into url ("binfile:" & tRequest["uploadFile"])
+   delete variable tRequest["body"]
+   put "scp://tester@" & sServer & "/home/tester/files/scp-file.bin" into tRequest["url"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SCP upload of a file", tAnswer["error"] is empty, tAnswer["curlCode"] && tAnswer["error"]
+   delete file ($HXTNET_OUT & "/scp-up.bin")
+   put sshRequest("sftp", "/home/tester/files/scp-up.bin") into tRequest
+   put sKeys & "/ecdsa" into tRequest["privateKeyFile"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SFTP download of what SCP uploaded", tAnswer["body"] is tData, tAnswer["curlCode"] && tAnswer["error"]
+   put sshRequest("sftp", "/home/tester/files/scp-file.bin") into tRequest
+   put sKeys & "/ecdsa" into tRequest["privateKeyFile"]
+   put $HXTNET_OUT & "/scp-down.bin" into tRequest["file"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SFTP download to a file of the file SCP uploaded", url ("binfile:" & tRequest["file"]) is tData & tData, tAnswer["curlCode"] && tAnswer["error"]
+   delete file ($HXTNET_OUT & "/scp-down.bin")
+
+   -- a listing, and commands, with a key
+   put sshRequest("sftp", "/home/tester/files/") into tRequest
+   put sKeys & "/ed25519" into tRequest["privateKeyFile"]
+   put true into tRequest["listNames"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SFTP listing with a key", tAnswer["body"] contains "hello.txt" and tAnswer["body"] contains "scp-up.bin", tAnswer["body"] && tAnswer["error"]
+   put "rm /home/tester/files/scp-up.bin" & return & "rm /home/tester/files/scp-file.bin" & return & "rm /home/tester/files/new/deeper/up.bin" & return & "rmdir /home/tester/files/new/deeper" & return & "rmdir /home/tester/files/new" into tRequest["commands"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SFTP commands with a key", tAnswer["error"] is empty and tAnswer["body"] is "hello.txt" & return or (tAnswer["error"] is empty and tAnswer["body"] contains "hello.txt" and not (tAnswer["body"] contains "scp")), tAnswer["body"] && tAnswer["error"]
+
+   -- an SCP server is checked like an SFTP one
+   put sshRequest("scp", "/home/tester/files/hello.txt") into tRequest
+   put sKeys & "/ed25519" into tRequest["privateKeyFile"]
+   put "strict" into tRequest["hostKeyCheck"]
+   put $HXTNET_ROOT & "/test/sftp/empty_hosts" into tRequest["knownHostsFile"]
+   put hxtNetSendSync(tRequest) into tAnswer
+   check "SCP: strict refuses a server that is not listed", tAnswer["curlCode"] is 60, tAnswer["curlCode"] && tAnswer["error"]
+
+   -- the tsNet layer
+   start using stack ($HXTNET_ROOT & "/src/tsnet.hyperxtalkscript")
+   local tSettings, tHeaders, tOut, tResult, tBytes
+   put sHosts into tSettings["known_hosts_file"]
+   put sKeys & "/ed25519-locked" into tSettings["ssh_private_key"]
+   put "key words" into tSettings["ssh_passphrase"]
+   put true into tSettings["no_reuse"]
+   put tsNetGetSync("sftp://tester@" & sServer & "/home/tester/files/hello.txt", tHeaders, tOut, tResult, tBytes, tSettings) into tData
+   check "tsNet: SFTP with ssh_private_key and ssh_passphrase", tData is "ssh file contents", tResult && tData
+end runTest

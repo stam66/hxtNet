@@ -20,6 +20,7 @@ for each platform from `third_party`.
 ./test/run.sh
 ./test/run.sh tsnet
 ./test/run.sh sftp
+test/sshd/run.sh && ./test/run.sh sshkeys
 ```
 
 - `./test/run.sh` starts local HTTP, FTP and mail servers
@@ -28,6 +29,12 @@ for each platform from `third_party`.
 - `./test/run.sh tsnet` runs the 72 checks of the tsNet layer.
 - `./test/run.sh sftp` runs about 30 checks of SFTP and FTPS against a
   public test server, which needs the internet.
+- `./test/run.sh sshkeys` runs 34 checks of SFTP with key files and of
+  SCP. `test/sshd/run.sh` first starts a throwaway SSH server in Docker on
+  port 2222 and makes the keys in `build/test/sshkeys`
+  (`test/sshd/run.sh stop` removes the server). On another machine, copy
+  that folder of keys over and set `HXTNET_SSH` to the server's address,
+  for example `10.0.0.5:2222`.
 
 On Windows, with the built `build` folder copied over and python installed:
 
