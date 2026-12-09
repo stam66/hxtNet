@@ -55,9 +55,13 @@ Type: library
 Version: 0.3.4
 
 Description:
-The handlers of the tsNet external (tsNetGet, tsNetPostSync and the rest),
-carried out by the Net library (com.hyperxtalk.library.net), so that scripts
-written for tsNet run without it. It needs the Net library to be loaded.
+A compatibility layer, purely for existing projects written for the tsNet
+external. It offers tsNet's handlers (tsNetGet, tsNetPostSync and the rest),
+carried out by the hxtNet library (com.hyperxtalk.library.net), so that such a
+project runs without being rewritten. It needs the hxtNet library to be loaded.
+
+It is not meant for new work. In new code use the hxtNet library's own hxtNet
+handlers, such as hxtNetGet and hxtNetSend, which this layer calls.
 
 Transfers that call back take a connection id of your choosing and return
 empty, or an error that starts "tsneterr:". When the transfer ends, the
@@ -131,7 +135,7 @@ constant kTimeoutDefaults = "60,0,300000,60000,30,1000"
 -- Starting up and settings for all transfers
 
 /**
-Summary: Checks that the Net library is loaded.
+Summary: Checks that the hxtNet library is loaded.
 
 The result: Empty in the result, or an error that starts "tsneterr:".
 */
@@ -139,7 +143,7 @@ command tsNetInit
    try
       get hxtNetVersion()
    catch tError
-      return "tsneterr: the Net library (com.hyperxtalk.library.net) is not loaded"
+      return "tsneterr: the hxtNet library (com.hyperxtalk.library.net) is not loaded"
    end try
    return empty
 end tsNetInit
@@ -1080,7 +1084,7 @@ private command tsnBuild @xRequest, pURL, pHeaders, pSettings
       end switch
    end repeat
    if tRedirects > 0 then put tRedirects into xRequest["postRedirect"]
-   -- SFTP servers are checked as the Net library checks them (see the top
+   -- SFTP servers are checked as the hxtNet library checks them (see the top
    -- of this script) unless tsNetVerifySSHHostKey false said otherwise.
    if sVerifyHostKey is false and xRequest["hostKeyCheck"] is empty then put "off" into xRequest["hostKeyCheck"]
 end tsnBuild
@@ -1130,7 +1134,7 @@ private function tsnStart pCaller, pConnectionID, pURL, pHeaders, pCallback, pSe
    return empty
 end tsnStart
 
--- The message of an error thrown by the Net library, without the lines the
+-- The message of an error thrown by the hxtNet library, without the lines the
 -- engine adds to it.
 private function tsnPlain pError
    local tLine

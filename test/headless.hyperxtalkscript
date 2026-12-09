@@ -1,5 +1,5 @@
 script "hxtNetHeadlessTest"
--- Headless check of the Net library.  Run with test/run.sh, which starts
+-- Headless check of the hxtNet library.  Run with test/run.sh, which starts
 -- test/server.py and sets:
 --   HXTNET_PKG   the built extension folder
 --   HXTNET_OUT   folder for the log

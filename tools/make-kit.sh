@@ -19,7 +19,7 @@ hxtNet test kit
 ===============
 
 1. Keep this folder together and open hxtNetTest.hyperxtalk in HyperXTalk.
-   The stack loads the Net library from the folder beside it; nothing needs
+   The stack loads the hxtNet library from the folder beside it; nothing needs
    installing.
 2. Click "Quick check".  It makes seven requests (an HTTPS page, a refused
    connection, five at once) and the log ends with

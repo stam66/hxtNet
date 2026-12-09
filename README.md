@@ -303,7 +303,7 @@ The body is the whole message, headers and all, with lines ending CRLF.
 ## Scripts written for tsNet
 
 `src/tsnet.hyperxtalkscript` is a script library with tsNet's handlers,
-carried out by this library. With the Net library loaded:
+carried out by this library. With the hxtNet library loaded:
 
     start using stack "/path/to/tsnet.hyperxtalkscript"
 
