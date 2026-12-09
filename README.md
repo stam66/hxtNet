@@ -335,3 +335,10 @@ and a script written for tsNet runs as it is:
 - Limits on transfer speed, and the debug callback of tsNet.
 - Trying it in a standalone, on each platform.
 - An ARM build of Windows would need its own `code` folder.
+
+## Licence
+
+hxtNet is under the MIT licence: see `LICENSE`. The libcurl shipped for
+Windows and the libraries built into it have their own licences, in
+`third_party/win-x64/licenses`, and the certificate list in
+`third_party/ca` is Mozilla's (see the README beside it).
