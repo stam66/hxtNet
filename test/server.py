@@ -35,6 +35,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(int(query["code"][0]), b"status body")
         elif url.path == "/redirect":
             self.reply(302, b"", {"Location": "/hello"})
+        elif url.path == "/moved":
+            # keeps the method and the body, so an upload is sent again
+            self.reply(307, b"", {"Location": "/count"})
         elif url.path == "/big":
             self.reply(200, bytes(range(256)) * 4096)
         elif url.path == "/gzip":

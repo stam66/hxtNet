@@ -366,6 +366,62 @@ command runTest
    catch tError
       check "upload of a missing file is refused", true, empty
    end try
+
+   -- a file is read a piece at a time as it is sent
+   local tLarge, tLargeFile, tLargeDigest
+   repeat 20
+      put tBig after tLarge
+   end repeat
+   put $HXTNET_OUT & "/upload-large.bin" into tLargeFile
+   put tLarge into url ("binfile:" & tLargeFile)
+   put md5Digest(tLarge) into tLargeDigest
+   get binaryDecode("H*", tLargeDigest, tLargeDigest)
+   put empty into tRequest
+   put sBase & "/count" into tRequest["url"]
+   put tLargeFile into tRequest["uploadFile"]
+   put "netDone" into tRequest["callback"]
+   put "netProgress" into tRequest["progress"]
+   put hxtNetSend(tRequest) into tId
+   check "upload a large file calls back", waitFor(tId, 30000), empty
+   check "upload a large file: arrived whole, as a POST", sDone[tId]["body"] is "20971520" && tLargeDigest, sDone[tId]["body"] && sDone[tId]["error"]
+   check "upload a large file: progress counts what was sent", sProgress[tId]["sent"] is 20971520, sProgress[tId]["sent"]
+   check "upload a large file: the file is closed afterwards", tLargeFile is not among the lines of the openFiles, the openFiles
+
+   put sBase & "/moved" into tRequest["url"]
+   put hxtNetSend(tRequest) into tId
+   check "upload through a redirect calls back", waitFor(tId, 30000), empty
+   check "upload through a redirect: sent again from the start", sDone[tId]["body"] is "20971520" && tLargeDigest, sDone[tId]["body"] && sDone[tId]["error"]
+
+   put sBase & "/count" into tRequest["url"]
+   put hxtNetSendSync(tRequest) into tResult
+   check "blocking upload of a large file", tResult["body"] is "20971520" && tLargeDigest and tResult["error"] is empty, tResult["body"] && tResult["error"]
+
+   -- two uploads of one file at a time, and one of a file the script has open
+   local tFirst, tSecond
+   put hxtNetSend(tRequest) into tFirst
+   put hxtNetSend(tRequest) into tSecond
+   check "two uploads of one file call back", waitFor(tFirst, 30000) and waitFor(tSecond, 30000), empty
+   check "two uploads of one file: both arrived whole", sDone[tFirst]["body"] is "20971520" && tLargeDigest and sDone[tSecond]["body"] is "20971520" && tLargeDigest, sDone[tFirst]["body"] && sDone[tSecond]["body"]
+   open file tFile for binary read
+   put tFile into tRequest["uploadFile"]
+   put hxtNetSend(tRequest) into tId
+   check "upload of a file the script has open calls back", waitFor(tId, 10000), empty
+   check "upload of a file the script has open: arrived whole", sDone[tId]["body"] is "1048576" && tDigest, sDone[tId]["body"] && sDone[tId]["error"]
+   check "upload of a file the script has open: it stays open", tFile is among the lines of the openFiles, the openFiles
+   close file tFile
+
+   -- cancelled part way, and a file with nothing in it
+   put tLargeFile into tRequest["uploadFile"]
+   put sBase & "/slow?ms=2000" into tRequest["url"]
+   put hxtNetSend(tRequest) into tId
+   get hxtNetCancel(tId)
+   check "a cancelled upload closes its file", tLargeFile is not among the lines of the openFiles, the openFiles
+   put empty into url ("binfile:" & tLargeFile)
+   put sBase & "/count" into tRequest["url"]
+   put hxtNetSend(tRequest) into tId
+   check "upload of an empty file calls back", waitFor(tId, 10000), empty
+   check "upload of an empty file", sDone[tId]["body"] is "0 d41d8cd98f00b204e9800998ecf8427e", sDone[tId]["body"] && sDone[tId]["error"]
+   delete file tLargeFile
    delete file tFile
 
    -- resuming a download, and cookies

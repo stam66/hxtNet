@@ -173,7 +173,7 @@ it alone, write its answer to a file, and report its progress:
 | `url` | needed; everything else is optional |
 | `method` | default GET, or POST when there is a body |
 | `headers`, `body`, `callback` | as for `hxtNetRequest` |
-| `uploadFile` | path of a file to send as the body (read into memory first) |
+| `uploadFile` | path of a file to send as the body; it is read from the disk a piece at a time as it is sent, so its size does not matter to memory |
 | `file` | path to write the response body to, as it arrives |
 | `progress` | message to send as the transfer goes on |
 | `sentHeaders` | true to get the headers that were sent, in `pInfo["sentHeaders"]` |
@@ -344,7 +344,6 @@ Not yet tried:
 
 Not yet built:
 
-- Uploading a file without reading it into memory first.
 - Limits on transfer speed, and the debug callback of tsNet.
 - A libcurl for Intel Macs; the one shipped is for Apple Silicon only.
 - An ARM build of Windows would need its own `code` folder.
